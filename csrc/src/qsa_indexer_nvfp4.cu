@@ -1177,6 +1177,7 @@ __global__ void l0xre_qsa_select_topm_and_expand_kernel(
         const int32_t * __restrict__ visible_blocks,
         int32_t * __restrict__ selected_vpages,
         int32_t * __restrict__ out_cols,
+        float * __restrict__ out_logits,
         int32_t * __restrict__ out_counts,
         int32_t num_reqs,
         int32_t decode_query_len,
@@ -1313,8 +1314,10 @@ __global__ void l0xre_qsa_select_topm_and_expand_kernel(
         my_out_cols[vp_emit_cols + i] = vp_cov_cols + (tail_cols - emit_tail) + i;
     }
     const int32_t total_emit = vp_emit_cols + emit_tail;
+    float * my_out_logits = out_logits + int64_t(row) * int64_t(max_out_cols);
     for (int32_t i = total_emit + tid; i < max_out_cols; i += blockDim.x) {
         my_out_cols[i] = -1;
+        my_out_logits[i] = -INFINITY;
     }
     if (tid == 0) {
         out_counts[row] = total_emit;
@@ -1667,7 +1670,7 @@ l0xre_status_t l0xre_qsa_idx_nvfp4_score_mapped_decode_bf16(
         const int32_t max_columns = page_table_width * page_size;
         l0xre_qsa_select_topm_and_expand_kernel<<<total_rows, 256, 0, stream>>>(
             d_coarse_scores, d_vp_members, d_vp_meta, d_visible_blocks,
-            d_selected_vpages, d_out_cols, d_out_counts,
+            d_selected_vpages, d_out_cols, d_out_logits, d_out_counts,
             num_reqs, decode_query_len, max_columns, max_vpages,
             vp_size, top_m_vpages, max_out_cols);
         if (cudaGetLastError() != cudaSuccess) {

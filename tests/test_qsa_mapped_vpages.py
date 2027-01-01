@@ -112,6 +112,7 @@ def test_mapped_vpages_coarse_and_fine_parity_full_coverage(
         assert max_diff < 1e-4, f"row={row}: fine score mismatch vs full decode: {max_diff}"
         if cnt < cols:
             assert (out_cols[row, cnt:] == -1).all()
+            assert torch.isneginf(out_logits[row, cnt:]).all()
 
 
 def test_mapped_vpages_partial_capacity_boundaries_incremental_and_validation() -> None:
@@ -176,7 +177,8 @@ def test_mapped_vpages_partial_capacity_boundaries_incremental_and_validation() 
         cs = torch.empty((1, max_vp), dtype=torch.float32, device=dev)
         sv = torch.empty((1, 4), dtype=torch.int32, device=dev)
         oc = torch.full((1, 64), -1, dtype=torch.int32, device=dev)
-        ol = torch.full((1, 64), -999.0, dtype=torch.float32, device=dev)
+        # Pre-poison output logits with +999.0 to verify unused suffix is overwritten with -inf (even at vis=0!)
+        ol = torch.full((1, 64), 999.0, dtype=torch.float32, device=dev)
         on = torch.zeros((1,), dtype=torch.int32, device=dev)
         _C.qsa_idx_nvfp4_score_mapped_decode(
             q, k_cache, pt, vp_k, vp_m, vp_meta,
@@ -185,6 +187,8 @@ def test_mapped_vpages_partial_capacity_boundaries_incremental_and_validation() 
         )
         torch.cuda.synchronize()
         assert int(on[0].item()) == vis_val
+        assert (oc[0, vis_val:] == -1).all()
+        assert torch.isneginf(ol[0, vis_val:]).all(), f"Expected -inf padded logits for vis={vis_val}"
         if vis_val > 0:
             assert oc[0, :vis_val].tolist() == list(range(vis_val))
             assert (ol[0, :vis_val] - full_logits[0, :vis_val]).abs().max().item() < 1e-4
@@ -235,6 +239,31 @@ def test_mapped_vpages_partial_capacity_boundaries_incremental_and_validation() 
     assert torch.equal(vp_k_inc3, vp_k_full3)
     assert torch.equal(vp_m_inc3, vp_m_full3)
     assert torch.equal(vp_meta_inc3, vp_meta_full3)
+
+    # Same-geometry slot reuse: after zeroing vp_meta[0] per API contract, incremental first_window=2
+    # rebuilds all windows from 0 cleanly for the new occupant without stale keys from the prior request.
+    keys_b = torch.randn((cols, 1, 128), dtype=torch.bfloat16, device=dev)
+    k_cache_b = torch.zeros_like(k_cache)
+    _C.qsa_idx_nvfp4_write(keys_b, torch.arange(cols, dtype=torch.int64, device=dev), k_cache_b)
+    vp_k_ref_b = torch.zeros_like(vp_k)
+    vp_m_ref_b = torch.full_like(vp_m, -1)
+    vp_meta_ref_b = torch.zeros_like(vp_meta)
+    _C.qsa_idx_nvfp4_build_vpages(
+        k_cache_b, pt, torch.tensor([256], dtype=torch.int32, device=dev),
+        vp_k_ref_b, vp_m_ref_b, vp_meta_ref_b, vp_size=16, window_vpages=4, first_window=0, adj_bonus=0.15,
+    )
+    vp_k_reuse = vp_k.clone()
+    vp_m_reuse = vp_m.clone()
+    vp_meta_reuse = vp_meta.clone()
+    vp_meta_reuse[0].zero_()  # caller resets reused slot metadata before incremental build
+    _C.qsa_idx_nvfp4_build_vpages(
+        k_cache_b, pt, torch.tensor([256], dtype=torch.int32, device=dev),
+        vp_k_reuse, vp_m_reuse, vp_meta_reuse, vp_size=16, window_vpages=4, first_window=2, adj_bonus=0.15,
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(vp_k_reuse, vp_k_ref_b)
+    assert torch.equal(vp_m_reuse, vp_m_ref_b)
+    assert torch.equal(vp_meta_reuse, vp_meta_ref_b)
 
     # 6) Validation: NaN adj_bonus, int32-overflow window_vpages, zero max_out_cols, misaligned sliced q,
     #    and extreme negative finite adj_bonus / OOB pb

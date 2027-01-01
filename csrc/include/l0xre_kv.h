@@ -311,15 +311,16 @@ l0xre_status_t l0xre_qsa_idx_nvfp4_score_prefill_bf16(
 // into virtual pages of `vp_size` keys with 72B NVFP4 centroid keys, then runs coarse Tensor
 // Core scoring over virtual pages followed by fine Tensor Core scoring over only the top-M
 // virtual pages' member columns plus the ungrouped causal tail.
-// `d_vp_meta` has shape [num_reqs, 2] int32 storing {built_vpages, built_window_vpages} so
-// scorer calls automatically inherit the exact causal window geometry used during building.
-// `first_window` is a hint for incremental builds: each request automatically rewinds to
-// `min(first_window, prev_built_vpages / window_vpages)` (or 0 if `prev_window_vpages !=
-// window_vpages` or reset) so heterogeneous batches and reused slots never publish unbuilt windows.
+// `d_vp_meta` is an input/output tensor of shape [num_reqs, 2] int32 storing
+// {built_vpages, built_window_vpages}. On `first_window > 0` incremental calls, each request
+// trusts prior `d_vp_meta[req]` when `prev_window_vpages == window_vpages` and rewinds only to
+// `min(first_window, prev_built_vpages / window_vpages)`. Callers MUST zero `d_vp_meta[req]`
+// (or pass `first_window = 0`) whenever a request slot is reused or its page table is remapped.
 // Supported launch bounds: `num_reqs <= 65535`, `window_vpages in [1, 64 / vp_size]`, and
 // `max_out_cols > 0`.
 // Note: Stage 1b prioritizes the most recent causal tail columns within `max_out_cols` and
 // truncates virtual-page selection if `max_out_cols < top_m_vpages * vp_size + tail_cols`.
+// Invalid or unused padded slots in `d_out_cols` / `d_out_logits` are filled with `-1` / `-INFINITY`.
 l0xre_status_t l0xre_qsa_idx_nvfp4_build_vpages(
         const void * d_k_cache_u8,             // [num_blocks, page_size, 1, 72] uint8
         int32_t num_blocks,

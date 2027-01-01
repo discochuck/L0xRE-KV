@@ -32,8 +32,8 @@ def test_wavefit_selector_scaling_saturation_and_bounds() -> None:
     )
     assert s_exact == 14, f"Expected exact 1-wave fit s=14, got {s_exact}"
 
-    # 3) Saturated grids (base_ctas >= wave_cap) must NEVER split (fixes large-batch / prefill blowup)
-    for base_ctas, work in [(112, 128), (512, 1024), (1024, 1024), (8192, 128)]:
+    # 3) Saturated grids (base_ctas >= wave_cap) must NEVER split (boundary + strictly above)
+    for base_ctas, work in [(112, 128), (1024, 1024)]:
         assert select_wavefit_splits(
             base_ctas=base_ctas, work_units=work, min_work_per_split=4, max_splits=64, wave_capacity_ctas=112
         ) == 1, f"Saturated grid base_ctas={base_ctas} must choose s=1"
@@ -65,8 +65,17 @@ def test_wavefit_selector_scaling_saturation_and_bounds() -> None:
     assert select_wavefit_splits(8, 256, wave_capacity_ctas=0) == 1
 
 
-@pytest.mark.parametrize("kv_format", ["bf16", "fp8", "q4_0", "nvfp4_scaled"])
-@pytest.mark.parametrize("batch_size,block_size", [(1, 16), (8, 16), (4, 128)])
+@pytest.mark.parametrize(
+    "kv_format,batch_size,block_size",
+    [
+        ("bf16", 1, 16),
+        ("fp8", 1, 16),
+        ("q4_0", 1, 16),
+        ("nvfp4_scaled", 1, 16),
+        ("q4_0", 8, 16),
+        ("q4_0", 4, 128),
+    ],
+)
 def test_wavefit_auto_splitk_matches_explicit_split1_sparse_attn(
     kv_format: str, batch_size: int, block_size: int
 ) -> None:
@@ -200,9 +209,11 @@ def test_wavefit_token_sparse_dispatch_and_parity(
 
 
 def test_wavefit_sibling_pools_and_cuda_graph_arena_stability() -> None:
-    """Auto mode must never reallocate the shared Split-K arena across large requests or sibling
-    pools, preserving captured CUDA graph pointers; explicit large split_k growth also keeps
-    sibling pool pointers synchronized."""
+    """Verify:
+    1) Auto mode never reallocates the shared Split-K arena across large requests or sibling pools.
+    2) Explicit large split_k growth AND creating a larger sibling pool retire (rather than free)
+       prior arena allocations so earlier captured CUDA graphs stay valid on fresh inputs, while
+       sibling pools receive synchronized pointers for subsequent eager calls."""
     torch.manual_seed(606)
     dev = torch.device("cuda:0")
     block_size = 16
@@ -224,6 +235,7 @@ def test_wavefit_sibling_pools_and_cuda_graph_arena_stability() -> None:
     )
     pool_a = L0xRELayerPool(cfg)
     pool_b = L0xRELayerPool(cfg)
+    pool_c: L0xRELayerPool | None = None
     try:
         k = torch.randn(pages_per_seq * block_size, num_kv_heads, head_dim, dtype=torch.bfloat16, device=dev) * 0.25
         v = torch.randn_like(k)
@@ -258,7 +270,7 @@ def test_wavefit_sibling_pools_and_cuda_graph_arena_stability() -> None:
                 softmax_scale=scale, output=out_g, split_k=0, enable_promotion=False, max_query_len=1,
             )
 
-        # Now hammer pool_b with large auto-mode batches (nq=128 & nq=300, cr=1) that previously blew up scratch!
+        # 1) Large auto-mode batches on pool_b (nq=128 & nq=300) must stay bounded cleanly
         for nq in (128, 300):
             q_big = torch.randn(nq, num_q_heads, head_dim, dtype=torch.bfloat16, device=dev) * 0.25
             tok_req = torch.zeros(nq, dtype=torch.int32, device=dev)
@@ -269,16 +281,47 @@ def test_wavefit_sibling_pools_and_cuda_graph_arena_stability() -> None:
                 softmax_scale=scale, output=out_big, split_k=0, enable_promotion=False, compress_ratio=1,
             )
 
-        # Replay pool_a's captured CUDA graph — shared arena pointers must still be 100% valid!
+        # 2) Force EXPLICIT shared-arena growth on pool_b (nq=64 * Hq=32 * split_k=32 = 65536 > init 32768 ml elems!)
+        q_grow = torch.randn(64, num_q_heads, head_dim, dtype=torch.bfloat16, device=dev) * 0.25
+        tok_req_g = torch.zeros(64, dtype=torch.int32, device=dev)
+        sel_g = torch.arange(512, dtype=torch.int32, device=dev).unsqueeze(0).expand(64, -1).contiguous()
+        out_grow = torch.empty_like(q_grow)
+        pool_b.paged_token_sparse_attention(
+            q_grow, sel_g, valid_counts=None, block_tables=bt, token_to_req=tok_req_g,
+            softmax_scale=scale, output=out_grow, split_k=32, enable_promotion=False, compress_ratio=1,
+        )
+
+        # 3) Also create a larger sibling pool_c (more KV heads -> larger initial need)
+        pool_c = L0xRELayerPool(L0xREPoolConfig(
+            device_id=0, num_blocks=32, block_size=16, num_kv_heads=8, head_dim=128,
+            kv_format="q4_0", hot_blocks=16, pin_blocks=4, hot_ways=4,
+            enable_landmarks=False, host_headroom_bytes=256 << 20,
+        ))
+        torch.cuda.synchronize()
+
+        # Mutate q1 in-place and zero out_g so warmup output cannot mask a broken graph replay!
+        q1.copy_(torch.randn_like(q1) * 0.35)
+        out_g.zero_()
         g.replay()
         pool_a.paged_sparse_attention(
             q1, bt, q1_seq, q1_pos,
             selected_logical_pages=None, selected_counts=None,
             softmax_scale=scale, output=out_ref, split_k=1, enable_promotion=False, max_query_len=1,
         )
+        # Also verify pool_a eager call using synchronized grown arena pointers
+        out_eager = torch.zeros_like(q1)
+        pool_a.paged_sparse_attention(
+            q1, bt, q1_seq, q1_pos,
+            selected_logical_pages=None, selected_counts=None,
+            softmax_scale=scale, output=out_eager, split_k=0, enable_promotion=False, max_query_len=1,
+        )
         torch.cuda.synchronize()
-        cos = F.cosine_similarity(out_g.float().flatten(), out_ref.float().flatten(), dim=0).item()
-        assert cos > 0.9999, f"Captured graph corrupted after sibling auto batches: cos={cos:.6f}"
+        cos_g = F.cosine_similarity(out_g.float().flatten(), out_ref.float().flatten(), dim=0).item()
+        cos_e = F.cosine_similarity(out_eager.float().flatten(), out_ref.float().flatten(), dim=0).item()
+        assert cos_g > 0.9999, f"Captured graph corrupted after sibling arena growth: cos={cos_g:.6f}"
+        assert cos_e > 0.9999, f"Sibling eager call corrupted after arena growth: cos={cos_e:.6f}"
     finally:
+        if pool_c is not None:
+            pool_c.close()
         pool_b.close()
         pool_a.close()

@@ -64,11 +64,12 @@ struct l0xre_layer_pool {
     l0xre_hot_stats_t * stats_host = nullptr;
     l0xre_hot_stats_t * stats_dev = nullptr;
 
-    // Reusable device scratch buffers (grown lazily, never shrunk during run)
+    // Reusable device scratch buffers (grown lazily, retired allocations kept live until release)
     float *  splitk_o = nullptr;
     float2 * splitk_ml = nullptr;
     size_t   splitk_o_cap_floats = 0;
     size_t   splitk_ml_cap_elems = 0;
+    bool     splitk_attached = false;
 
     float *  selector_scores = nullptr;
     size_t   selector_scores_cap_floats = 0;

@@ -60,6 +60,13 @@ struct l0xre_layer_pool {
     __half * k_min = nullptr;
     __half * k_max = nullptr;
 
+    // Landmark mutation tracking for certified route leases (allocated when landmarks enabled):
+    // lm_block_frozen[b] == 1 indicates block b is referenced by an anchored middle range;
+    // any subsequent kv_write_and_index or copy_blocks touching block b clears the flag
+    // and atomically increments *lm_epoch on GPU (zero CPU sync).
+    uint32_t *           lm_block_frozen = nullptr; // [num_blocks]
+    unsigned long long * lm_epoch = nullptr;        // [1]
+
     // Zero-copy mapped stats struct
     l0xre_hot_stats_t * stats_host = nullptr;
     l0xre_hot_stats_t * stats_dev = nullptr;
@@ -72,6 +79,9 @@ struct l0xre_layer_pool {
 
     float *  selector_scores = nullptr;
     size_t   selector_scores_cap_floats = 0;
+
+    float *  selector_norms = nullptr;
+    size_t   selector_norms_cap_floats = 0;
 
     size_t total_vram_bytes = 0;
 };
@@ -114,6 +124,11 @@ __device__ __forceinline__ uint32_t l0xre_float_to_ordered(float f) {
     const uint32_t u = __float_as_uint(f);
     const uint32_t mask = (u & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u;
     return u ^ mask;
+}
+
+__device__ __forceinline__ float l0xre_ordered_to_float(uint32_t u) {
+    const uint32_t mask = (u & 0x80000000u) ? 0x80000000u : 0xFFFFFFFFu;
+    return __uint_as_float(u ^ mask);
 }
 
 // Atomic min/max on __half using 32-bit aligned CAS (race-free across concurrent token writes).
@@ -188,6 +203,9 @@ l0xre_status_t l0xre_ensure_splitk_scratch(
         l0xre_layer_pool_t * pool, size_t need_o_floats, size_t need_ml_elems);
 
 l0xre_status_t l0xre_ensure_selector_scratch(
+        l0xre_layer_pool_t * pool, size_t need_floats);
+
+l0xre_status_t l0xre_ensure_selector_norms_scratch(
         l0xre_layer_pool_t * pool, size_t need_floats);
 
 __device__ __forceinline__ void l0xre_mma_m16n8k16_bf16_acc(

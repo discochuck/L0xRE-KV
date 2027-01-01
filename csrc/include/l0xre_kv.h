@@ -180,6 +180,66 @@ l0xre_status_t l0xre_select_pages_universal_bf16(
         int32_t * d_selected_counts,           // [num_queries, num_kv_heads]
         cudaStream_t stream);
 
+// Step 2b: Certified exact sparse-route reuse (Rebase / Lease, arXiv:2612.23896 & 2612.21489).
+// Maintains per-(seq, kv_head) anchored top-(K + slack) candidate sets and multi-bucket
+// omitted upper envelopes. On decode steps where query drift stays within the certified bound,
+// only the leased candidates (plus up to max_new_pages newly graduated pages) are rescored,
+// guaranteeing exact top-K parity with l0xre_select_pages_universal_bf16().
+// Automatically invalidates on any landmark mutation (kv_write_and_index / copy_blocks) of an
+// anchored middle block; callers reusing a seq slot with a different block_table should call
+// l0xre_route_lease_invalidate().
+typedef struct l0xre_route_lease l0xre_route_lease_t;
+
+typedef struct l0xre_route_lease_config_t {
+    int32_t max_seqs;        // Max sequence indices tracked [0, max_seqs)
+    int32_t max_q_heads;     // Max query heads (multiple of pool->cfg.num_kv_heads)
+    int32_t max_top_k_pages; // Max top_k_pages eligible for leased reuse
+    int32_t slack_pages;     // Extra slack pages stored per lease beyond top_k_pages (e.g. 32)
+    int32_t max_new_pages;   // Max newly graduated middle pages scored incrementally (0 -> default 16)
+} l0xre_route_lease_config_t;
+
+typedef struct l0xre_route_lease_stats_t {
+    uint64_t hits;                // Certified fast-path route reuses
+    uint64_t misses;              // Full-scan fallbacks / re-anchors
+    uint64_t dense_skips;         // Dense or trivial rows (no middle selection needed)
+    uint64_t pages_scored_leased; // Candidate middle pages scored on certified hits
+    uint64_t pages_scored_full;   // Middle pages scored on full-scan misses
+} l0xre_route_lease_stats_t;
+
+l0xre_status_t l0xre_route_lease_create(
+        const l0xre_layer_pool_t * pool,
+        const l0xre_route_lease_config_t * cfg,
+        l0xre_route_lease_t ** out_lease);
+
+void           l0xre_route_lease_destroy(l0xre_route_lease_t * lease);
+
+// Invalidate specific sequence slots (or all slots when d_seq_ids == NULL / num_seqs <= 0).
+l0xre_status_t l0xre_route_lease_invalidate(
+        l0xre_route_lease_t * lease,
+        const int32_t * d_seq_ids,
+        int32_t num_seqs,
+        cudaStream_t stream);
+
+l0xre_status_t l0xre_route_lease_get_stats(
+        const l0xre_route_lease_t * lease,
+        l0xre_route_lease_stats_t * out);
+
+l0xre_status_t l0xre_route_lease_reset_stats(
+        l0xre_route_lease_t * lease);
+
+l0xre_status_t l0xre_select_pages_leased_bf16(
+        l0xre_layer_pool_t * pool,
+        l0xre_route_lease_t * lease,
+        const void * d_query_bf16,
+        int32_t query_stride_tok,
+        const int32_t * d_block_tables,
+        const int32_t * d_query_seq_idx,
+        const int32_t * d_query_positions,
+        const l0xre_select_params_t * params,
+        int32_t * d_selected_logical_pages,
+        int32_t * d_selected_counts,
+        cudaStream_t stream);
+
 // Step 3: Direct-Host + 4-Way Hot-Cache Indirect Paged FlashAttention + Compact Deferred Promotion.
 // Works identically whether d_selected_logical_pages came from l0xre_select_pages_universal_bf16()
 // OR from a model-native indexer (Qwen4 QSA, DeepSeek DSA, Inkling-2, etc.) OR NULL (full dense!).

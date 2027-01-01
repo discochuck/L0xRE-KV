@@ -1923,14 +1923,19 @@ l0xre_status_t l0xre_paged_token_sparse_attention_bf16(
             const int32_t tc_q_tiles = (gqa + PREFILL_TC_NWARPS - 1) / PREFILL_TC_NWARPS;
             const int32_t nqt = (params->num_queries + tile_q - 1) / tile_q;
             const int32_t spec_base_ctas = pool->cfg.num_kv_heads * tc_q_tiles * nqt;
-            const int32_t wave_cap = pool->wave_cap_spec > 0
+            const int32_t raw_spec_cap = pool->wave_cap_spec > 0
                 ? pool->wave_cap_spec
                 : (std::max<int32_t>(1, pool->sm_count) * 2);
+            // spec_qtiled_splitk often runs at 1-2 CTAs/SM due to register/smem footprint;
+            // target at least 4*SM wave capacity so pow2 splits hide host-backed PCIe latency.
+            const int32_t wave_cap = std::max<int32_t>(
+                raw_spec_cap,
+                std::max<int32_t>(1, pool->sm_count) * 4);
             // Search eligible pow2 split counts [2..scratch_max_s] directly for spec_qtiled_splitk_kernel
             k_splits = l0xre_wavefit_select_splits_impl(
                 spec_base_ctas,
                 work_tiles,
-                L0XRE_WAVEFIT_DEFAULT_MIN_WORK,
+                2,
                 scratch_max_s,
                 wave_cap,
                 1,
@@ -1939,10 +1944,11 @@ l0xre_status_t l0xre_paged_token_sparse_attention_bf16(
             const int32_t wave_cap = pool->wave_cap_tok > 0
                 ? pool->wave_cap_tok
                 : (std::max<int32_t>(1, pool->sm_count) * 4);
+            // 2 tiles (32 tokens) per split keeps low-batch k=512 decode able to fill a full wave
             k_splits = l0xre_wavefit_select_splits_impl(
                 base_ctas,
                 work_tiles,
-                L0XRE_WAVEFIT_DEFAULT_MIN_WORK,
+                2,
                 scratch_max_s,
                 wave_cap,
                 0,

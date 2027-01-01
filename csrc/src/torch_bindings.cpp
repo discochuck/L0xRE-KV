@@ -593,6 +593,136 @@ void py_qsa_idx_nvfp4_score_prefill(
         "l0xre_qsa_idx_nvfp4_score_prefill_bf16");
 }
 
+void py_qsa_idx_nvfp4_build_vpages(
+        const torch::Tensor & k_cache_u8,
+        const torch::Tensor & page_table,
+        const torch::Tensor & num_cols_per_req,
+        torch::Tensor & vp_k_cache_u8,
+        torch::Tensor & vp_members,
+        torch::Tensor & vp_counts,
+        int64_t vp_size,
+        int64_t window_vpages,
+        double adj_bonus) {
+    TORCH_CHECK(k_cache_u8.is_cuda() && k_cache_u8.dtype() == torch::kUInt8 && k_cache_u8.dim() == 4);
+    TORCH_CHECK(k_cache_u8.size(2) == 1 && k_cache_u8.size(3) == 72 && k_cache_u8.stride(3) == 1);
+    TORCH_CHECK(page_table.is_cuda() && page_table.dtype() == torch::kInt32 && page_table.dim() == 2 &&
+                page_table.stride(1) == 1);
+    TORCH_CHECK(num_cols_per_req.is_cuda() && num_cols_per_req.dtype() == torch::kInt32 && num_cols_per_req.is_contiguous());
+    TORCH_CHECK(vp_k_cache_u8.is_cuda() && vp_k_cache_u8.dtype() == torch::kUInt8 && vp_k_cache_u8.is_contiguous() &&
+                vp_k_cache_u8.dim() == 4 && vp_k_cache_u8.size(2) == 1 && vp_k_cache_u8.size(3) == 72);
+    TORCH_CHECK(vp_members.is_cuda() && vp_members.dtype() == torch::kInt32 && vp_members.is_contiguous() &&
+                vp_members.dim() == 3 && vp_members.size(2) == vp_size);
+    TORCH_CHECK(vp_counts.is_cuda() && vp_counts.dtype() == torch::kInt32 && vp_counts.is_contiguous());
+    const int64_t num_reqs = page_table.size(0);
+    TORCH_CHECK(num_cols_per_req.numel() >= num_reqs && vp_counts.numel() >= num_reqs);
+    TORCH_CHECK(vp_k_cache_u8.size(0) == num_reqs && vp_members.size(0) == num_reqs);
+    TORCH_CHECK(vp_k_cache_u8.size(1) == vp_members.size(1));
+
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    check_status(
+        l0xre_qsa_idx_nvfp4_build_vpages(
+            k_cache_u8.data_ptr(),
+            int64_t(k_cache_u8.stride(0)),
+            int64_t(k_cache_u8.stride(1)),
+            page_table.data_ptr<int32_t>(),
+            int64_t(page_table.stride(0)),
+            num_cols_per_req.data_ptr<int32_t>(),
+            vp_k_cache_u8.data_ptr(),
+            vp_members.data_ptr<int32_t>(),
+            vp_counts.data_ptr<int32_t>(),
+            int32_t(num_reqs),
+            int32_t(k_cache_u8.size(1)),
+            int32_t(page_table.size(1)),
+            int32_t(vp_k_cache_u8.size(1)),
+            int32_t(vp_size),
+            int32_t(window_vpages),
+            float(adj_bonus),
+            stream),
+        "l0xre_qsa_idx_nvfp4_build_vpages");
+}
+
+void py_qsa_idx_nvfp4_score_mapped_decode(
+        const torch::Tensor & q,
+        const torch::Tensor & k_cache_u8,
+        const torch::Tensor & page_table,
+        const torch::Tensor & vp_k_cache_u8,
+        const torch::Tensor & vp_members,
+        const torch::Tensor & vp_counts,
+        const torch::Tensor & visible_blocks,
+        torch::Tensor & coarse_scores,
+        torch::Tensor & selected_vpages,
+        torch::Tensor & out_cols,
+        torch::Tensor & out_logits,
+        torch::Tensor & out_counts,
+        int64_t decode_query_len,
+        int64_t window_vpages) {
+    TORCH_CHECK(q.is_cuda() && q.dtype() == torch::kBFloat16 && q.dim() == 3);
+    TORCH_CHECK((q.size(1) == 4 || q.size(1) == 8) && q.size(2) == 128 && q.stride(2) == 1);
+    TORCH_CHECK(k_cache_u8.is_cuda() && k_cache_u8.dtype() == torch::kUInt8 && k_cache_u8.dim() == 4);
+    TORCH_CHECK(k_cache_u8.size(2) == 1 && k_cache_u8.size(3) == 72 && k_cache_u8.stride(3) == 1);
+    TORCH_CHECK(page_table.is_cuda() && page_table.dtype() == torch::kInt32 && page_table.dim() == 2 &&
+                page_table.stride(1) == 1);
+    TORCH_CHECK(vp_k_cache_u8.is_cuda() && vp_k_cache_u8.dtype() == torch::kUInt8 && vp_k_cache_u8.is_contiguous() &&
+                vp_k_cache_u8.dim() == 4 && vp_k_cache_u8.size(2) == 1 && vp_k_cache_u8.size(3) == 72);
+    TORCH_CHECK(vp_members.is_cuda() && vp_members.dtype() == torch::kInt32 && vp_members.is_contiguous() &&
+                vp_members.dim() == 3);
+    TORCH_CHECK(vp_counts.is_cuda() && vp_counts.dtype() == torch::kInt32 && vp_counts.is_contiguous());
+    TORCH_CHECK(visible_blocks.is_cuda() && visible_blocks.dtype() == torch::kInt32 && visible_blocks.is_contiguous());
+    TORCH_CHECK(coarse_scores.is_cuda() && coarse_scores.dtype() == torch::kFloat32 && coarse_scores.is_contiguous() &&
+                coarse_scores.dim() == 2);
+    TORCH_CHECK(selected_vpages.is_cuda() && selected_vpages.dtype() == torch::kInt32 && selected_vpages.is_contiguous() &&
+                selected_vpages.dim() == 2);
+    TORCH_CHECK(out_cols.is_cuda() && out_cols.dtype() == torch::kInt32 && out_cols.is_contiguous() &&
+                out_cols.dim() == 2);
+    TORCH_CHECK(out_logits.is_cuda() && out_logits.dtype() == torch::kFloat32 && out_logits.is_contiguous() &&
+                out_logits.dim() == 2);
+    TORCH_CHECK(out_counts.is_cuda() && out_counts.dtype() == torch::kInt32 && out_counts.is_contiguous());
+
+    const int64_t num_reqs = page_table.size(0);
+    const int64_t total_rows = num_reqs * decode_query_len;
+    TORCH_CHECK(decode_query_len > 0 && q.size(0) == total_rows);
+    TORCH_CHECK(vp_k_cache_u8.size(0) == num_reqs && vp_members.size(0) == num_reqs && vp_counts.numel() >= num_reqs);
+    TORCH_CHECK(vp_k_cache_u8.size(1) == vp_members.size(1));
+    TORCH_CHECK(visible_blocks.numel() >= total_rows && out_counts.numel() >= total_rows);
+    TORCH_CHECK(coarse_scores.size(0) == total_rows && coarse_scores.size(1) == vp_k_cache_u8.size(1));
+    TORCH_CHECK(selected_vpages.size(0) == total_rows && selected_vpages.size(1) > 0);
+    TORCH_CHECK(out_cols.size(0) == total_rows && out_logits.size(0) == total_rows &&
+                out_cols.size(1) == out_logits.size(1));
+
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    check_status(
+        l0xre_qsa_idx_nvfp4_score_mapped_decode_bf16(
+            q.data_ptr(),
+            int64_t(q.stride(0)),
+            int64_t(q.stride(1)),
+            int32_t(q.size(1)),
+            k_cache_u8.data_ptr(),
+            int64_t(k_cache_u8.stride(0)),
+            int64_t(k_cache_u8.stride(1)),
+            page_table.data_ptr<int32_t>(),
+            int64_t(page_table.stride(0)),
+            vp_k_cache_u8.data_ptr(),
+            vp_members.data_ptr<int32_t>(),
+            vp_counts.data_ptr<int32_t>(),
+            visible_blocks.data_ptr<int32_t>(),
+            coarse_scores.data_ptr<float>(),
+            selected_vpages.data_ptr<int32_t>(),
+            out_cols.data_ptr<int32_t>(),
+            out_logits.data_ptr<float>(),
+            out_counts.data_ptr<int32_t>(),
+            int32_t(num_reqs),
+            int32_t(decode_query_len),
+            int32_t(k_cache_u8.size(1)),
+            int32_t(page_table.size(1)),
+            int32_t(vp_k_cache_u8.size(1)),
+            int32_t(vp_members.size(2)),
+            int32_t(window_vpages),
+            int32_t(selected_vpages.size(1)),
+            int32_t(out_cols.size(1)),
+            stream),
+        "l0xre_qsa_idx_nvfp4_score_mapped_decode_bf16");
+}
+
 int64_t py_mamba_pool_create(
         int64_t device_id,
         int64_t num_logical_blocks,
@@ -758,6 +888,37 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("qsa_idx_nvfp4_write", &py_qsa_idx_nvfp4_write, "Quantize BF16 compressed keys into 72B/row NVFP4 indexer cache");
     m.def("qsa_idx_nvfp4_score_decode", &py_qsa_idx_nvfp4_score_decode, "Tensor Core m16n8k16 NVFP4 paged QSA indexer decode scoring");
     m.def("qsa_idx_nvfp4_score_prefill", &py_qsa_idx_nvfp4_score_prefill, "Tensor Core m16n8k16 NVFP4 paged QSA indexer prefill scoring");
+    m.def(
+        "qsa_idx_nvfp4_build_vpages",
+        &py_qsa_idx_nvfp4_build_vpages,
+        py::arg("k_cache_u8"),
+        py::arg("page_table"),
+        py::arg("num_cols_per_req"),
+        py::arg("vp_k_cache_u8"),
+        py::arg("vp_members"),
+        py::arg("vp_counts"),
+        py::arg("vp_size") = 16,
+        py::arg("window_vpages") = 4,
+        py::arg("adj_bonus") = 0.15,
+        "MappedAttention (arXiv:2612.30315) causal virtual-page builder over NVFP4 QSA keys");
+    m.def(
+        "qsa_idx_nvfp4_score_mapped_decode",
+        &py_qsa_idx_nvfp4_score_mapped_decode,
+        py::arg("q"),
+        py::arg("k_cache_u8"),
+        py::arg("page_table"),
+        py::arg("vp_k_cache_u8"),
+        py::arg("vp_members"),
+        py::arg("vp_counts"),
+        py::arg("visible_blocks"),
+        py::arg("coarse_scores"),
+        py::arg("selected_vpages"),
+        py::arg("out_cols"),
+        py::arg("out_logits"),
+        py::arg("out_counts"),
+        py::arg("decode_query_len"),
+        py::arg("window_vpages") = 4,
+        "MappedAttention two-stage coarse-to-fine NVFP4 QSA decode scorer");
     m.def("mamba_pool_create", &py_mamba_pool_create, "Create pinned host-RAM backing pool for cold Mamba prefix checkpoints");
     m.def("mamba_pool_destroy", &py_mamba_pool_destroy, "Destroy Mamba checkpoint host backing pool");
     m.def("mamba_pool_info", &py_mamba_pool_info, "Get Mamba checkpoint host backing pool info");

@@ -4,6 +4,7 @@
 
 #include "l0xre_internal.cuh"
 
+#include <cmath>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <math.h>
@@ -736,9 +737,10 @@ __device__ __forceinline__ void l0xre_encode_nvfp4_row_warp(
 }
 
 // Kernel M1: Build causal virtual pages within each local span window of W = window_vpages * vp_size <= 64 cols.
-// Grid: (max_windows, num_reqs), Block: 128 threads (4 warps).
+// Grid: (num_window_blocks, num_reqs), Block: 128 threads (4 warps).
 __global__ void l0xre_qsa_idx_nvfp4_build_vpages_kernel(
         const uint8_t * __restrict__ k_cache_u8,
+        int32_t num_blocks,
         int64_t cache_block_stride,
         int64_t cache_slot_stride,
         const int32_t * __restrict__ page_table,
@@ -746,16 +748,17 @@ __global__ void l0xre_qsa_idx_nvfp4_build_vpages_kernel(
         const int32_t * __restrict__ num_cols_per_req,
         uint8_t * __restrict__ vp_k_cache_u8,
         int32_t * __restrict__ vp_members,
-        int32_t * __restrict__ vp_counts,
+        int32_t * __restrict__ vp_meta,
         int32_t num_reqs,
         int32_t page_size,
         int32_t page_table_width,
         int32_t max_vpages,
         int32_t vp_size,
         int32_t window_vpages,
+        int32_t first_window,
         float   adj_bonus) {
     const int32_t req = int32_t(blockIdx.y);
-    const int32_t win_idx = int32_t(blockIdx.x);
+    const int32_t win_idx = first_window + int32_t(blockIdx.x);
     if (req >= num_reqs) {
         return;
     }
@@ -767,16 +770,21 @@ __global__ void l0xre_qsa_idx_nvfp4_build_vpages_kernel(
 
     const int32_t window_cols = window_vpages * vp_size;
     const int32_t full_windows = n_cols / window_cols;
-    const int32_t max_built_vp = min(max_vpages, full_windows * window_vpages);
+    // Round capacity down to a whole number of complete causal windows so no unbuilt virtual page
+    // can ever be published in vp_meta (fixes partial-window capacity hazard).
+    const int32_t max_fit_windows = max_vpages / window_vpages;
+    const int32_t built_windows = min(full_windows, max_fit_windows);
+    const int32_t max_built_vp = built_windows * window_vpages;
 
-    if (win_idx == 0 && threadIdx.x == 0) {
-        vp_counts[req] = max_built_vp;
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        vp_meta[int64_t(req) * 2 + 0] = max_built_vp;
+        vp_meta[int64_t(req) * 2 + 1] = window_vpages;
     }
 
-    const int32_t vp_base = win_idx * window_vpages;
-    if (vp_base + window_vpages > max_built_vp) {
+    if (win_idx < 0 || win_idx >= built_windows) {
         return;
     }
+    const int32_t vp_base = win_idx * window_vpages;
 
     const int32_t col_start = win_idx * window_cols;
     const int32_t * pt_req = page_table + int64_t(req) * pt_stride_req;
@@ -799,7 +807,7 @@ __global__ void l0xre_qsa_idx_nvfp4_build_vpages_kernel(
         float v4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         if (lp < page_table_width) {
             const int32_t pb = __ldg(pt_req + lp);
-            if (pb >= 0) {
+            if (pb >= 0 && pb < num_blocks) {
                 const uint8_t * row_ptr =
                     k_cache_u8 + int64_t(pb) * cache_block_stride + int64_t(off) * cache_slot_stride;
                 l0xre_dequant_nvfp4_row_warp(row_ptr, lane, v4);
@@ -880,12 +888,15 @@ __global__ void l0xre_qsa_idx_nvfp4_build_vpages_kernel(
             __syncthreads();
 
             if (threadIdx.x == 0) {
-                int32_t best_j = -1;
-                float best_s = -1e31f;
-                for (int32_t j = 0; j < window_cols; ++j) {
+                const uint64_t win_mask = (window_cols == 64) ? ~0ULL : ((1ULL << window_cols) - 1ULL);
+                const uint64_t free_mask = (~s_assigned_mask) & win_mask;
+                int32_t best_j = __ffsll(static_cast<long long>(free_mask)) - 1;
+                float best_s = s_sim[best_j];
+                for (int32_t j = best_j + 1; j < window_cols; ++j) {
                     if ((s_assigned_mask & (1ULL << j)) == 0ULL) {
-                        if (s_sim[j] > best_s) {
-                            best_s = s_sim[j];
+                        const float cand_s = s_sim[j];
+                        if (cand_s > best_s) {
+                            best_s = cand_s;
                             best_j = j;
                         }
                     }
@@ -932,7 +943,8 @@ __global__ void l0xre_qsa_idx_nvfp4_build_vpages_kernel(
 }
 
 // Kernel M2 (Stage 1): Tensor Core m16n8k16 coarse scoring over virtual-page NVFP4 keys.
-// Only scores causal virtual pages whose entire window lies strictly inside [0, vis_q).
+// Reads built geometry {built_vp_count, built_window_vpages} from vp_meta and only scores
+// causal virtual pages whose entire window lies strictly inside [0, vis_q).
 template <int32_t NUM_HEADS, int32_t MAX_M_TILES>
 __global__ void __launch_bounds__(128, 4)
 l0xre_qsa_idx_nvfp4_score_vpages_kernel(
@@ -940,14 +952,13 @@ l0xre_qsa_idx_nvfp4_score_vpages_kernel(
         int64_t q_stride_tok,
         int64_t q_stride_h,
         const uint8_t * __restrict__ vp_k_cache_u8,
-        const int32_t * __restrict__ vp_counts,
+        const int32_t * __restrict__ vp_meta,
         const int32_t * __restrict__ visible_blocks,
         float * __restrict__ coarse_scores,
         int32_t num_reqs,
         int32_t decode_query_len,
         int32_t max_vpages,
         int32_t vp_size,
-        int32_t window_vpages,
         int32_t iters_per_cta) {
     const int32_t req = int32_t(blockIdx.y);
     if (req >= num_reqs) {
@@ -959,8 +970,14 @@ l0xre_qsa_idx_nvfp4_score_vpages_kernel(
         return;
     }
 
-    const int32_t built_vp = min(max_vpages, max(0, __ldg(vp_counts + req)));
-    const int32_t window_cols = window_vpages * vp_size;
+    const int32_t raw_built_vp = __ldg(vp_meta + int64_t(req) * 2 + 0);
+    const int32_t built_wv = __ldg(vp_meta + int64_t(req) * 2 + 1);
+    const bool valid_meta = (built_wv > 0 && built_wv * vp_size <= kMappedMaxWindowCols);
+    const int32_t eff_wv = valid_meta ? built_wv : 1;
+    const int32_t built_vp = valid_meta
+        ? ((min(max_vpages, max(0, raw_built_vp)) / eff_wv) * eff_wv)
+        : 0;
+    const int32_t window_cols = eff_wv * vp_size;
     const int64_t q_row_base = int64_t(req) * int64_t(decode_query_len) + int64_t(q_off_in_req);
 
     int32_t vis_vp[kMaxQPerChunk];
@@ -968,9 +985,9 @@ l0xre_qsa_idx_nvfp4_score_vpages_kernel(
 #pragma unroll
     for (int32_t i = 0; i < kMaxQPerChunk; ++i) {
         int32_t v = 0;
-        if (i < q_count) {
+        if (i < q_count && built_vp > 0) {
             const int32_t v_cols = max(0, __ldg(visible_blocks + q_row_base + i));
-            v = min(built_vp, (v_cols / window_cols) * window_vpages);
+            v = min(built_vp, (v_cols / window_cols) * eff_wv);
         }
         vis_vp[i] = v;
         if (v > max_vis_vp) {
@@ -1123,7 +1140,7 @@ l0xre_qsa_idx_nvfp4_score_vpages_kernel(
 __global__ void l0xre_qsa_select_topm_and_expand_kernel(
         const float * __restrict__ coarse_scores,
         const int32_t * __restrict__ vp_members,
-        const int32_t * __restrict__ vp_counts,
+        const int32_t * __restrict__ vp_meta,
         const int32_t * __restrict__ visible_blocks,
         int32_t * __restrict__ selected_vpages,
         int32_t * __restrict__ out_cols,
@@ -1133,7 +1150,6 @@ __global__ void l0xre_qsa_select_topm_and_expand_kernel(
         int32_t max_columns,
         int32_t max_vpages,
         int32_t vp_size,
-        int32_t window_vpages,
         int32_t top_m_vpages,
         int32_t max_out_cols) {
     const int32_t row = int32_t(blockIdx.x);
@@ -1144,10 +1160,18 @@ __global__ void l0xre_qsa_select_topm_and_expand_kernel(
     }
 
     const int32_t req = row / decode_query_len;
-    const int32_t built_vp = min(max_vpages, max(0, __ldg(vp_counts + req)));
+    const int32_t raw_built_vp = __ldg(vp_meta + int64_t(req) * 2 + 0);
+    const int32_t built_wv = __ldg(vp_meta + int64_t(req) * 2 + 1);
+    const bool valid_meta = (built_wv > 0 && built_wv * vp_size <= kMappedMaxWindowCols);
+    const int32_t eff_wv = valid_meta ? built_wv : 1;
+    const int32_t built_vp = valid_meta
+        ? ((min(max_vpages, max(0, raw_built_vp)) / eff_wv) * eff_wv)
+        : 0;
     const int32_t vis_cols = min(max_columns, max(0, __ldg(visible_blocks + row)));
-    const int32_t window_cols = window_vpages * vp_size;
-    const int32_t n_elig_vp = min(built_vp, (vis_cols / window_cols) * window_vpages);
+    const int32_t window_cols = eff_wv * vp_size;
+    const int32_t n_elig_vp = (built_vp > 0)
+        ? min(built_vp, (vis_cols / window_cols) * eff_wv)
+        : 0;
     const int32_t vp_cov_cols = n_elig_vp * vp_size;
     const int32_t tail_cols = max(0, vis_cols - vp_cov_cols);
 
@@ -1235,14 +1259,22 @@ __global__ void l0xre_qsa_select_topm_and_expand_kernel(
     }
     __syncthreads();
 
-    // Expand selected virtual pages' member column IDs + ungrouped causal tail into compact out_cols
+    // Expand selected virtual pages' member column IDs + ungrouped causal tail into compact out_cols.
+    // Defensively guard every expanded member against [0, vis_cols) to enforce strict causality.
     const int32_t vp_emit_cols = m_sel * vp_size;
     const int32_t * req_members = vp_members + int64_t(req) * int64_t(max_vpages) * int64_t(vp_size);
     for (int32_t idx = tid; idx < vp_emit_cols; idx += blockDim.x) {
         const int32_t vi = idx / vp_size;
         const int32_t mi = idx % vp_size;
         const int32_t vp_id = my_sel_vp[vi];
-        my_out_cols[idx] = req_members[int64_t(vp_id) * int64_t(vp_size) + mi];
+        int32_t col_id = -1;
+        if (vp_id >= 0 && vp_id < n_elig_vp) {
+            const int32_t cand = req_members[int64_t(vp_id) * int64_t(vp_size) + mi];
+            if (cand >= 0 && cand < vis_cols) {
+                col_id = cand;
+            }
+        }
+        my_out_cols[idx] = col_id;
     }
     for (int32_t i = tid; i < emit_tail; i += blockDim.x) {
         my_out_cols[vp_emit_cols + i] = vp_cov_cols + (tail_cols - emit_tail) + i;
@@ -1257,7 +1289,7 @@ __global__ void l0xre_qsa_select_topm_and_expand_kernel(
 }
 
 // Kernel M4 (Stage 2): Fine NVFP4 Tensor Core m16n8k16 scoring over ONLY the compact candidate columns.
-// Grid: (cand_tiles, num_reqs * decode_query_len), Block: 128 threads (4 warps).
+// Grid: (num_reqs * decode_query_len, cand_tiles) so row index uses full 31-bit grid.x range.
 template <int32_t NUM_HEADS>
 __global__ void __launch_bounds__(128, 4)
 l0xre_qsa_idx_nvfp4_score_fine_members_kernel(
@@ -1265,6 +1297,7 @@ l0xre_qsa_idx_nvfp4_score_fine_members_kernel(
         int64_t q_stride_tok,
         int64_t q_stride_h,
         const uint8_t * __restrict__ k_cache_u8,
+        int32_t num_blocks,
         int64_t cache_block_stride,
         int64_t cache_slot_stride,
         const int32_t * __restrict__ page_table,
@@ -1278,13 +1311,13 @@ l0xre_qsa_idx_nvfp4_score_fine_members_kernel(
         int32_t page_table_width,
         int32_t max_out_cols,
         int32_t iters_per_cta) {
-    const int32_t row = int32_t(blockIdx.y);
+    const int32_t row = int32_t(blockIdx.x);
     const int32_t total_rows = num_reqs * decode_query_len;
     if (row >= total_rows) {
         return;
     }
     const int32_t n_cand = min(max_out_cols, max(0, __ldg(out_counts + row)));
-    const int32_t cta_start = int32_t(blockIdx.x) * (iters_per_cta * kColsPerIter);
+    const int32_t cta_start = int32_t(blockIdx.y) * (iters_per_cta * kColsPerIter);
     if (cta_start >= n_cand) {
         return;
     }
@@ -1332,7 +1365,7 @@ l0xre_qsa_idx_nvfp4_score_fine_members_kernel(
                 const int32_t lp = col_g / page_size;
                 const int32_t off = col_g % page_size;
                 const int32_t pb = __ldg(pt_req + lp);
-                if (pb >= 0) {
+                if (pb >= 0 && pb < num_blocks) {
                     const uint8_t * row_ptr =
                         k_cache_u8 + int64_t(pb) * cache_block_stride + int64_t(off) * cache_slot_stride;
                     const uint2 * row_u2 = reinterpret_cast<const uint2 *>(row_ptr);
@@ -1397,6 +1430,7 @@ extern "C" {
 
 l0xre_status_t l0xre_qsa_idx_nvfp4_build_vpages(
         const void * d_k_cache_u8,
+        int32_t num_blocks,
         int64_t cache_block_stride,
         int64_t cache_slot_stride,
         const int32_t * d_page_table,
@@ -1404,36 +1438,43 @@ l0xre_status_t l0xre_qsa_idx_nvfp4_build_vpages(
         const int32_t * d_num_cols_per_req,
         void * d_vp_k_cache_u8,
         int32_t * d_vp_members,
-        int32_t * d_vp_counts,
+        int32_t * d_vp_meta,
         int32_t num_reqs,
         int32_t page_size,
         int32_t page_table_width,
         int32_t max_vpages,
         int32_t vp_size,
         int32_t window_vpages,
+        int32_t first_window,
         float   adj_bonus,
         cudaStream_t stream) {
     if (num_reqs <= 0 || max_vpages <= 0) {
         return L0XRE_OK;
     }
     if (!d_k_cache_u8 || !d_page_table || !d_num_cols_per_req ||
-        !d_vp_k_cache_u8 || !d_vp_members || !d_vp_counts) {
+        !d_vp_k_cache_u8 || !d_vp_members || !d_vp_meta) {
         return L0XRE_ERR_INVALID_ARG;
     }
-    if (page_size <= 0 || page_table_width <= 0 ||
+    if (num_blocks <= 0 || page_size <= 0 || page_table_width <= 0 || first_window < 0 ||
         (vp_size != 8 && vp_size != 16 && vp_size != 32) ||
-        window_vpages <= 0 || (vp_size * window_vpages) > kMappedMaxWindowCols) {
+        window_vpages <= 0 || (vp_size * window_vpages) > kMappedMaxWindowCols ||
+        !std::isfinite(adj_bonus)) {
         return L0XRE_ERR_INVALID_ARG;
     }
-    if ((cache_block_stride & 7) != 0 || (cache_slot_stride & 7) != 0 || cache_slot_stride < kIdxRowBytes) {
+    if ((reinterpret_cast<uintptr_t>(d_k_cache_u8) & 7u) != 0u ||
+        (reinterpret_cast<uintptr_t>(d_vp_k_cache_u8) & 7u) != 0u ||
+        (cache_block_stride & 7) != 0 || (cache_slot_stride & 7) != 0 ||
+        cache_slot_stride < kIdxRowBytes) {
         return L0XRE_ERR_INVALID_ARG;
     }
 
-    const int32_t max_windows = max(1, (max_vpages + window_vpages - 1) / window_vpages);
-    const dim3 grid(max_windows, num_reqs, 1);
+    const int32_t max_fit_windows = max_vpages / window_vpages;
+    const int32_t num_win_blocks = (first_window < max_fit_windows) ? (max_fit_windows - first_window) : 1;
+    const dim3 grid(num_win_blocks, num_reqs, 1);
     const dim3 block(128, 1, 1);
     l0xre_qsa_idx_nvfp4_build_vpages_kernel<<<grid, block, 0, stream>>>(
         reinterpret_cast<const uint8_t *>(d_k_cache_u8),
+        num_blocks,
         cache_block_stride,
         cache_slot_stride,
         d_page_table,
@@ -1441,13 +1482,14 @@ l0xre_status_t l0xre_qsa_idx_nvfp4_build_vpages(
         d_num_cols_per_req,
         reinterpret_cast<uint8_t *>(d_vp_k_cache_u8),
         d_vp_members,
-        d_vp_counts,
+        d_vp_meta,
         num_reqs,
         page_size,
         page_table_width,
         max_vpages,
         vp_size,
         window_vpages,
+        first_window,
         adj_bonus);
     return cudaGetLastError() == cudaSuccess ? L0XRE_OK : L0XRE_ERR_CUDA;
 }
@@ -1458,13 +1500,14 @@ l0xre_status_t l0xre_qsa_idx_nvfp4_score_mapped_decode_bf16(
         int64_t q_stride_h,
         int32_t num_heads,
         const void * d_k_cache_u8,
+        int32_t num_blocks,
         int64_t cache_block_stride,
         int64_t cache_slot_stride,
         const int32_t * d_page_table,
         int64_t pt_stride_req,
         const void * d_vp_k_cache_u8,
         const int32_t * d_vp_members,
-        const int32_t * d_vp_counts,
+        const int32_t * d_vp_meta,
         const int32_t * d_visible_blocks,
         float * d_coarse_scores,
         int32_t * d_selected_vpages,
@@ -1477,7 +1520,6 @@ l0xre_status_t l0xre_qsa_idx_nvfp4_score_mapped_decode_bf16(
         int32_t page_table_width,
         int32_t max_vpages,
         int32_t vp_size,
-        int32_t window_vpages,
         int32_t top_m_vpages,
         int32_t max_out_cols,
         cudaStream_t stream) {
@@ -1485,19 +1527,24 @@ l0xre_status_t l0xre_qsa_idx_nvfp4_score_mapped_decode_bf16(
         return L0XRE_OK;
     }
     if (!d_q_bf16 || !d_k_cache_u8 || !d_page_table || !d_vp_k_cache_u8 || !d_vp_members ||
-        !d_vp_counts || !d_visible_blocks || !d_coarse_scores || !d_selected_vpages ||
+        !d_vp_meta || !d_visible_blocks || !d_coarse_scores || !d_selected_vpages ||
         !d_out_cols || !d_out_logits || !d_out_counts) {
         return L0XRE_ERR_INVALID_ARG;
     }
     if (num_heads != 4 && num_heads != 8) {
         return L0XRE_ERR_UNSUPPORTED;
     }
-    if (max_vpages <= 0 || top_m_vpages <= 0 ||
-        (vp_size != 8 && vp_size != 16 && vp_size != 32) ||
-        window_vpages <= 0 || (vp_size * window_vpages) > kMappedMaxWindowCols) {
+    if (num_blocks <= 0 || max_vpages <= 0 || top_m_vpages <= 0 ||
+        (vp_size != 8 && vp_size != 16 && vp_size != 32)) {
         return L0XRE_ERR_INVALID_ARG;
     }
-    if ((cache_block_stride & 7) != 0 || (cache_slot_stride & 7) != 0 || cache_slot_stride < kIdxRowBytes) {
+    // Enforce 16-byte alignment for vectorized uint4 query loads and 8-byte alignment for uint2 KV loads.
+    if ((reinterpret_cast<uintptr_t>(d_q_bf16) & 15u) != 0u ||
+        (q_stride_tok & 7) != 0 || (q_stride_h & 7) != 0 ||
+        (reinterpret_cast<uintptr_t>(d_k_cache_u8) & 7u) != 0u ||
+        (reinterpret_cast<uintptr_t>(d_vp_k_cache_u8) & 7u) != 0u ||
+        (cache_block_stride & 7) != 0 || (cache_slot_stride & 7) != 0 ||
+        cache_slot_stride < kIdxRowBytes) {
         return L0XRE_ERR_INVALID_ARG;
     }
 
@@ -1517,30 +1564,30 @@ l0xre_status_t l0xre_qsa_idx_nvfp4_score_mapped_decode_bf16(
         if (num_heads == 4) {
             if (decode_query_len <= 4) {
                 l0xre_qsa_idx_nvfp4_score_vpages_kernel<4, 1><<<grid, block, 0, stream>>>(
-                    q_ptr, q_stride_tok, q_stride_h, vp_k_ptr, d_vp_counts, d_visible_blocks,
-                    d_coarse_scores, num_reqs, decode_query_len, max_vpages, vp_size, window_vpages, iters_per_cta);
+                    q_ptr, q_stride_tok, q_stride_h, vp_k_ptr, d_vp_meta, d_visible_blocks,
+                    d_coarse_scores, num_reqs, decode_query_len, max_vpages, vp_size, iters_per_cta);
             } else {
                 l0xre_qsa_idx_nvfp4_score_vpages_kernel<4, 2><<<grid, block, 0, stream>>>(
-                    q_ptr, q_stride_tok, q_stride_h, vp_k_ptr, d_vp_counts, d_visible_blocks,
-                    d_coarse_scores, num_reqs, decode_query_len, max_vpages, vp_size, window_vpages, iters_per_cta);
+                    q_ptr, q_stride_tok, q_stride_h, vp_k_ptr, d_vp_meta, d_visible_blocks,
+                    d_coarse_scores, num_reqs, decode_query_len, max_vpages, vp_size, iters_per_cta);
             }
         } else {
             if (decode_query_len <= 2) {
                 l0xre_qsa_idx_nvfp4_score_vpages_kernel<8, 1><<<grid, block, 0, stream>>>(
-                    q_ptr, q_stride_tok, q_stride_h, vp_k_ptr, d_vp_counts, d_visible_blocks,
-                    d_coarse_scores, num_reqs, decode_query_len, max_vpages, vp_size, window_vpages, iters_per_cta);
+                    q_ptr, q_stride_tok, q_stride_h, vp_k_ptr, d_vp_meta, d_visible_blocks,
+                    d_coarse_scores, num_reqs, decode_query_len, max_vpages, vp_size, iters_per_cta);
             } else if (decode_query_len <= 4) {
                 l0xre_qsa_idx_nvfp4_score_vpages_kernel<8, 2><<<grid, block, 0, stream>>>(
-                    q_ptr, q_stride_tok, q_stride_h, vp_k_ptr, d_vp_counts, d_visible_blocks,
-                    d_coarse_scores, num_reqs, decode_query_len, max_vpages, vp_size, window_vpages, iters_per_cta);
+                    q_ptr, q_stride_tok, q_stride_h, vp_k_ptr, d_vp_meta, d_visible_blocks,
+                    d_coarse_scores, num_reqs, decode_query_len, max_vpages, vp_size, iters_per_cta);
             } else if (decode_query_len <= 6) {
                 l0xre_qsa_idx_nvfp4_score_vpages_kernel<8, 3><<<grid, block, 0, stream>>>(
-                    q_ptr, q_stride_tok, q_stride_h, vp_k_ptr, d_vp_counts, d_visible_blocks,
-                    d_coarse_scores, num_reqs, decode_query_len, max_vpages, vp_size, window_vpages, iters_per_cta);
+                    q_ptr, q_stride_tok, q_stride_h, vp_k_ptr, d_vp_meta, d_visible_blocks,
+                    d_coarse_scores, num_reqs, decode_query_len, max_vpages, vp_size, iters_per_cta);
             } else {
                 l0xre_qsa_idx_nvfp4_score_vpages_kernel<8, 4><<<grid, block, 0, stream>>>(
-                    q_ptr, q_stride_tok, q_stride_h, vp_k_ptr, d_vp_counts, d_visible_blocks,
-                    d_coarse_scores, num_reqs, decode_query_len, max_vpages, vp_size, window_vpages, iters_per_cta);
+                    q_ptr, q_stride_tok, q_stride_h, vp_k_ptr, d_vp_meta, d_visible_blocks,
+                    d_coarse_scores, num_reqs, decode_query_len, max_vpages, vp_size, iters_per_cta);
             }
         }
         if (cudaGetLastError() != cudaSuccess) {
@@ -1553,10 +1600,10 @@ l0xre_status_t l0xre_qsa_idx_nvfp4_score_mapped_decode_bf16(
     {
         const int32_t max_columns = page_table_width * page_size;
         l0xre_qsa_select_topm_and_expand_kernel<<<total_rows, 256, 0, stream>>>(
-            d_coarse_scores, d_vp_members, d_vp_counts, d_visible_blocks,
+            d_coarse_scores, d_vp_members, d_vp_meta, d_visible_blocks,
             d_selected_vpages, d_out_cols, d_out_counts,
             num_reqs, decode_query_len, max_columns, max_vpages,
-            vp_size, window_vpages, top_m_vpages, max_out_cols);
+            vp_size, top_m_vpages, max_out_cols);
         if (cudaGetLastError() != cudaSuccess) {
             return L0XRE_ERR_CUDA;
         }
@@ -1566,17 +1613,17 @@ l0xre_status_t l0xre_qsa_idx_nvfp4_score_mapped_decode_bf16(
     {
         const int32_t iters_per_cta = (max_out_cols >= 2048) ? 4 : 2;
         const int32_t cols_per_cta = iters_per_cta * kColsPerIter;
-        const int32_t grid_x = (max_out_cols + cols_per_cta - 1) / cols_per_cta;
-        const dim3 grid(grid_x, total_rows, 1);
+        const int32_t cand_tiles = (max_out_cols + cols_per_cta - 1) / cols_per_cta;
+        const dim3 grid(total_rows, cand_tiles, 1);
         const dim3 block(kWarpsPerCta * 32, 1, 1);
         if (num_heads == 4) {
             l0xre_qsa_idx_nvfp4_score_fine_members_kernel<4><<<grid, block, 0, stream>>>(
-                q_ptr, q_stride_tok, q_stride_h, k_ptr, cache_block_stride, cache_slot_stride,
+                q_ptr, q_stride_tok, q_stride_h, k_ptr, num_blocks, cache_block_stride, cache_slot_stride,
                 d_page_table, pt_stride_req, d_out_cols, d_out_counts, d_out_logits,
                 num_reqs, decode_query_len, page_size, page_table_width, max_out_cols, iters_per_cta);
         } else {
             l0xre_qsa_idx_nvfp4_score_fine_members_kernel<8><<<grid, block, 0, stream>>>(
-                q_ptr, q_stride_tok, q_stride_h, k_ptr, cache_block_stride, cache_slot_stride,
+                q_ptr, q_stride_tok, q_stride_h, k_ptr, num_blocks, cache_block_stride, cache_slot_stride,
                 d_page_table, pt_stride_req, d_out_cols, d_out_counts, d_out_logits,
                 num_reqs, decode_query_len, page_size, page_table_width, max_out_cols, iters_per_cta);
         }

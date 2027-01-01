@@ -181,14 +181,15 @@ l0xre_status_t l0xre_select_pages_universal_bf16(
         int32_t * d_selected_counts,           // [num_queries, num_kv_heads]
         cudaStream_t stream);
 
-// Step 2b: Certified exact sparse-route reuse (Rebase / Lease, arXiv:2612.23896 & 2612.21489).
+// Step 2b: Certified sparse-route reuse (Rebase / Lease, arXiv:2612.23896 & 2612.21489).
 // Maintains per-(seq, kv_head) anchored top-(K + slack) candidate sets and 16-cell 2D
 // (score_gap x norm) omitted upper envelopes with conservative FP32 forward-error bounds.
 // On decode steps where query drift stays within the certified bound, only the leased
 // candidates (plus up to max_new_pages newly graduated pages) are rescored while verifying
-// a 128-bit fingerprint over all anchored middle (block_id, landmark_version) pairs,
-// guaranteeing exact top-K parity with l0xre_select_pages_universal_bf16() even across
-// interior block-table remaps or per-block landmark writes.
+// a 128-bit fingerprint over all anchored middle (block_id, 32-bit landmark_version) pairs,
+// preserving exact top-K route set membership vs l0xre_select_pages_universal_bf16() (falling
+// back to stock full scan on straddling cutoff ties; emission order within top-K follows
+// atomic scheduling as in stock).
 // Ownership: each lease is bound to its creating pool and is not thread/multi-stream safe
 // for concurrent invocations on the same lease instance.
 typedef struct l0xre_route_lease l0xre_route_lease_t;
@@ -216,6 +217,9 @@ l0xre_status_t l0xre_route_lease_create(
 
 void           l0xre_route_lease_destroy(l0xre_route_lease_t * lease);
 
+// Return the CUDA device_id associated with the lease's creating pool (or -1 if NULL).
+int32_t        l0xre_route_lease_device_id(const l0xre_route_lease_t * lease);
+
 // Invalidate specific sequence slots (or all slots when d_seq_ids == NULL / num_seqs <= 0).
 l0xre_status_t l0xre_route_lease_invalidate(
         l0xre_route_lease_t * lease,
@@ -236,6 +240,7 @@ l0xre_status_t l0xre_select_pages_leased_bf16(
         const void * d_query_bf16,
         int32_t query_stride_tok,
         const int32_t * d_block_tables,
+        int32_t num_seqs,
         const int32_t * d_query_seq_idx,
         const int32_t * d_query_positions,
         const l0xre_select_params_t * params,

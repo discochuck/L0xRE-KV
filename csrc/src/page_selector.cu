@@ -14,7 +14,7 @@ static constexpr int32_t L0XRE_LEASE_SCORE_BINS = 4;
 static constexpr int32_t L0XRE_LEASE_NORM_BINS = 4;
 static constexpr int32_t L0XRE_LEASE_NUM_BUCKETS = L0XRE_LEASE_SCORE_BINS * L0XRE_LEASE_NORM_BINS;
 static constexpr int32_t L0XRE_SELECTOR_Q_CHUNK = 64;
-// Conservative FP32 forward-error multiplier (>3.2x worst-case IEEE gamma_256 = 3.05e-5)
+// Conservative FP32 forward-error multiplier (>6.5x worst-case IEEE gamma_256 ~= 1.53e-5)
 // covering both anchor and current dot-product reductions under --use_fast_math.
 static constexpr float L0XRE_CERT_FP32_GAMMA = 1.0e-4f;
 
@@ -93,11 +93,10 @@ __device__ __forceinline__ void l0xre_compute_mid_bt_fingerprint(
         const int32_t lp = eff_sink + idx;
         const int32_t pb = __ldg(&seq_bt[lp]);
         const uint32_t ver = (lm_block_ver && pb >= 0 && pb < num_blocks) ? __ldg(&lm_block_ver[pb]) : 0u;
-        const uint64_t key =
-            (uint64_t(uint32_t(lp)) << 32) ^
-            (uint64_t(uint32_t(pb)) * 0x9e3779b97f4a7c15ULL) ^
-            (uint64_t(ver) * 0xd6e8feb86659fd93ULL);
-        const uint64_t m = l0xre_mix64(key);
+        // Mix each field non-linearly so simultaneous changes to (pb, ver) cannot cancel linearly
+        const uint64_t m0 = l0xre_mix64(uint64_t(uint32_t(lp)) ^ 0x9e3779b97f4a7c15ULL);
+        const uint64_t m1 = l0xre_mix64(m0 ^ (uint64_t(uint32_t(pb)) + 0xbf58476d1ce4e5b9ULL));
+        const uint64_t m  = l0xre_mix64(m1 ^ (uint64_t(ver) + 0x94d049bb133111ebULL));
         lx ^= m;
         ls += l0xre_mix64(m ^ 0x517cc1b727220a95ULL);
     }
@@ -435,6 +434,7 @@ __global__ void l0xre_lease_check_kernel(
         int32_t num_kv_heads,
         int32_t block_size,
         int32_t num_blocks,
+        int32_t num_seqs,
         int32_t max_blocks_per_seq,
         int32_t sink_pages,
         int32_t window_pages,
@@ -456,7 +456,7 @@ __global__ void l0xre_lease_check_kernel(
     const int32_t row = q_offset + local_row;
     const int32_t hit_idx = local_row * num_kv_heads + h_kv;
     const int32_t seq = query_seq_idx[row];
-    if (seq < 0) {
+    if (seq < 0 || seq >= num_seqs) {
         if (tid == 0) {
             out_counts[size_t(row) * size_t(num_kv_heads) + size_t(h_kv)] = 0;
             row_hit[hit_idx] = 1u;
@@ -828,6 +828,7 @@ __global__ void l0xre_lease_anchor_kernel(
         int32_t num_kv_heads,
         int32_t block_size,
         int32_t num_blocks,
+        int32_t num_seqs,
         int32_t max_blocks_per_seq,
         int32_t sink_pages,
         int32_t window_pages,
@@ -852,7 +853,7 @@ __global__ void l0xre_lease_anchor_kernel(
 
     const int32_t row = q_offset + local_row;
     const int32_t seq = query_seq_idx[row];
-    if (seq < 0) {
+    if (seq < 0 || seq >= num_seqs) {
         if (tid == 0) {
             out_counts[size_t(row) * size_t(num_kv_heads) + size_t(h_kv)] = 0;
         }
@@ -1271,6 +1272,7 @@ l0xre_status_t launch_leased_selector(
         const __nv_bfloat16 * q_ptr,
         int32_t query_stride_tok,
         const int32_t * d_block_tables,
+        int32_t num_seqs,
         const int32_t * d_query_seq_idx,
         const int32_t * d_query_positions,
         const l0xre_select_params_t * p,
@@ -1308,7 +1310,7 @@ l0xre_status_t launch_leased_selector(
             q_off, cur_q,
             p->num_q_heads, pool->cfg.num_kv_heads,
             pool->cfg.block_size, pool->cfg.num_blocks,
-            p->max_blocks_per_seq,
+            num_seqs, p->max_blocks_per_seq,
             p->sink_pages, p->window_pages, p->top_k_pages,
             p->dense_threshold_pages, p->max_selected_pages,
             lease->max_seqs, lease->max_gqa,
@@ -1335,7 +1337,7 @@ l0xre_status_t launch_leased_selector(
             q_off, cur_q,
             p->num_q_heads, pool->cfg.num_kv_heads,
             pool->cfg.block_size, pool->cfg.num_blocks,
-            p->max_blocks_per_seq,
+            num_seqs, p->max_blocks_per_seq,
             p->sink_pages, p->window_pages, p->top_k_pages,
             p->dense_threshold_pages, p->max_selected_pages,
             lease->max_seqs, lease->max_gqa,
@@ -1409,6 +1411,13 @@ l0xre_status_t l0xre_route_lease_create(
         cfg->max_top_k_pages <= 0 || cfg->slack_pages < 0 || cfg->max_new_pages < 0) {
         return L0XRE_ERR_INVALID_ARG;
     }
+    const int64_t lease_pages64 = int64_t(cfg->max_top_k_pages) + int64_t(cfg->slack_pages);
+    const int64_t new_pages64 = (cfg->max_new_pages > 0) ? int64_t(cfg->max_new_pages) : 16;
+    const int64_t cand_pages64 = lease_pages64 + new_pages64;
+    if (lease_pages64 > int64_t(INT32_MAX) || cand_pages64 > int64_t(INT32_MAX) ||
+        int64_t(cfg->max_seqs) * int64_t(pool->cfg.num_kv_heads) > int64_t(INT32_MAX)) {
+        return L0XRE_ERR_INVALID_ARG;
+    }
     if (cudaSetDevice(pool->cfg.device_id) != cudaSuccess) {
         return L0XRE_ERR_CUDA;
     }
@@ -1423,9 +1432,9 @@ l0xre_status_t l0xre_route_lease_create(
     lease->max_gqa = cfg->max_q_heads / pool->cfg.num_kv_heads;
     lease->max_top_k_pages = cfg->max_top_k_pages;
     lease->slack_pages = cfg->slack_pages;
-    lease->max_lease_pages = cfg->max_top_k_pages + cfg->slack_pages;
-    lease->max_new_pages = cfg->max_new_pages > 0 ? cfg->max_new_pages : 16;
-    lease->max_cand_pages = lease->max_lease_pages + lease->max_new_pages;
+    lease->max_lease_pages = int32_t(lease_pages64);
+    lease->max_new_pages = int32_t(new_pages64);
+    lease->max_cand_pages = int32_t(cand_pages64);
 
     const size_t total_slots = size_t(lease->max_seqs) * size_t(lease->num_kv_heads);
     const size_t chunk_slots = size_t(L0XRE_SELECTOR_Q_CHUNK) * size_t(lease->num_kv_heads);
@@ -1480,6 +1489,10 @@ void l0xre_route_lease_destroy(l0xre_route_lease_t * lease) {
     delete lease;
 }
 
+int32_t l0xre_route_lease_device_id(const l0xre_route_lease_t * lease) {
+    return lease ? lease->device_id : -1;
+}
+
 l0xre_status_t l0xre_route_lease_invalidate(
         l0xre_route_lease_t * lease,
         const int32_t * d_seq_ids,
@@ -1532,6 +1545,7 @@ l0xre_status_t l0xre_select_pages_leased_bf16(
         const void * d_query_bf16,
         int32_t query_stride_tok,
         const int32_t * d_block_tables,
+        int32_t num_seqs,
         const int32_t * d_query_seq_idx,
         const int32_t * d_query_positions,
         const l0xre_select_params_t * params,
@@ -1539,7 +1553,8 @@ l0xre_status_t l0xre_select_pages_leased_bf16(
         int32_t * d_selected_counts,
         cudaStream_t stream) {
     if (!pool || !lease || !params || !d_query_bf16 || !d_block_tables ||
-        !d_query_seq_idx || !d_query_positions || !d_selected_logical_pages || !d_selected_counts) {
+        !d_query_seq_idx || !d_query_positions || !d_selected_logical_pages || !d_selected_counts ||
+        num_seqs <= 0) {
         return L0XRE_ERR_INVALID_ARG;
     }
     if (params->num_queries <= 0) {
@@ -1563,13 +1578,13 @@ l0xre_status_t l0xre_select_pages_leased_bf16(
     switch (pool->cfg.head_dim) {
         case 64:
             return launch_leased_selector<64>(pool, lease, q_ptr, query_stride_tok, d_block_tables,
-                d_query_seq_idx, d_query_positions, params, d_selected_logical_pages, d_selected_counts, stream);
+                num_seqs, d_query_seq_idx, d_query_positions, params, d_selected_logical_pages, d_selected_counts, stream);
         case 128:
             return launch_leased_selector<128>(pool, lease, q_ptr, query_stride_tok, d_block_tables,
-                d_query_seq_idx, d_query_positions, params, d_selected_logical_pages, d_selected_counts, stream);
+                num_seqs, d_query_seq_idx, d_query_positions, params, d_selected_logical_pages, d_selected_counts, stream);
         case 256:
             return launch_leased_selector<256>(pool, lease, q_ptr, query_stride_tok, d_block_tables,
-                d_query_seq_idx, d_query_positions, params, d_selected_logical_pages, d_selected_counts, stream);
+                num_seqs, d_query_seq_idx, d_query_positions, params, d_selected_logical_pages, d_selected_counts, stream);
         default:
             return L0XRE_ERR_UNSUPPORTED;
     }

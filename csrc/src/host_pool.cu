@@ -631,6 +631,12 @@ void l0xre_layer_pool_destroy(l0xre_layer_pool_t * pool) {
     }
     if (pool->selector_scores)(void) cudaFree(pool->selector_scores);
     if (pool->selector_norms) (void) cudaFree(pool->selector_norms);
+    for (void * old_ptr : pool->retired_selector_allocs) {
+        if (old_ptr) {
+            (void) cudaFree(old_ptr);
+        }
+    }
+    pool->retired_selector_allocs.clear();
     if (pool->stats_dev)      (void) cudaFree(pool->stats_dev);
     if (pool->stats_host)     (void) cudaFreeHost(pool->stats_host);
     free_host_mapped_region(pool->host_k);
@@ -777,16 +783,17 @@ l0xre_status_t l0xre_ensure_splitk_scratch(
 l0xre_status_t l0xre_ensure_selector_scratch(
         l0xre_layer_pool_t * pool, size_t need_floats) {
     if (need_floats > pool->selector_scores_cap_floats) {
-        if (pool->selector_scores) {
-            (void) cudaFree(pool->selector_scores);
-            pool->selector_scores = nullptr;
-            pool->selector_scores_cap_floats = 0;
-        }
-        const size_t alloc_floats = std::max(need_floats, need_floats + (need_floats >> 2));
-        if (cudaMalloc(&pool->selector_scores, alloc_floats * sizeof(float)) != cudaSuccess) {
+        const size_t alloc_floats = std::max(need_floats, std::max(pool->selector_scores_cap_floats * 2u, need_floats + (need_floats >> 2)));
+        float * new_ptr = nullptr;
+        if (cudaMalloc(&new_ptr, alloc_floats * sizeof(float)) != cudaSuccess) {
             (void) cudaGetLastError();
             return L0XRE_ERR_OOM_DEVICE;
         }
+        if (pool->selector_scores) {
+            // Keep prior buffer live until pool destruction so captured CUDA graphs stay valid
+            pool->retired_selector_allocs.push_back(pool->selector_scores);
+        }
+        pool->selector_scores = new_ptr;
         pool->selector_scores_cap_floats = alloc_floats;
     }
     return L0XRE_OK;
@@ -795,16 +802,16 @@ l0xre_status_t l0xre_ensure_selector_scratch(
 l0xre_status_t l0xre_ensure_selector_norms_scratch(
         l0xre_layer_pool_t * pool, size_t need_floats) {
     if (need_floats > pool->selector_norms_cap_floats) {
-        if (pool->selector_norms) {
-            (void) cudaFree(pool->selector_norms);
-            pool->selector_norms = nullptr;
-            pool->selector_norms_cap_floats = 0;
-        }
-        const size_t alloc_floats = std::max(need_floats, need_floats + (need_floats >> 2));
-        if (cudaMalloc(&pool->selector_norms, alloc_floats * sizeof(float)) != cudaSuccess) {
+        const size_t alloc_floats = std::max(need_floats, std::max(pool->selector_norms_cap_floats * 2u, need_floats + (need_floats >> 2)));
+        float * new_ptr = nullptr;
+        if (cudaMalloc(&new_ptr, alloc_floats * sizeof(float)) != cudaSuccess) {
             (void) cudaGetLastError();
             return L0XRE_ERR_OOM_DEVICE;
         }
+        if (pool->selector_norms) {
+            pool->retired_selector_allocs.push_back(pool->selector_norms);
+        }
+        pool->selector_norms = new_ptr;
         pool->selector_norms_cap_floats = alloc_floats;
     }
     return L0XRE_OK;

@@ -10,6 +10,7 @@
 #include <cuda_fp8.h>
 #include <stdint.h>
 #include <stddef.h>
+#include <vector>
 
 static constexpr int32_t L0XRE_TAG_EMPTY = -1;
 static constexpr int32_t L0XRE_MAX_BLOCK_ID = (1 << 24) - 1;
@@ -81,6 +82,10 @@ struct l0xre_layer_pool {
 
     float *  selector_norms = nullptr;
     size_t   selector_norms_cap_floats = 0;
+
+    // Retired selector scratch buffers kept live until pool destruction so captured CUDA
+    // graphs referencing earlier scratch pointers remain valid even after later eager growth.
+    std::vector<void *> retired_selector_allocs;
 
     size_t total_vram_bytes = 0;
 };

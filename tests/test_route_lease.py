@@ -271,8 +271,8 @@ def test_route_lease_pool_binding_interior_remap_and_per_seq_isolation() -> None
     2) An interior omitted block-table remap ([..., old_pb, ...] -> [..., new_pb, ...]) auto-invalidates.
     3) Mutating an anchored middle block of seq 0 invalidates seq 0 ONLY (seq 1 still hits!).
     4) Graduating newly-entered middle pages (pages 184..186) are scored live and can enter top-K.
-    5) Straddling cutoff ties fall back safely and match stock universal sets.
-    6) Undersized max_selected_pages < sink + window stays strictly in bounds.
+    5) CoW copy_blocks increments destination block version and invalidates stale leases.
+    6) Undersized max_selected_pages (both sparse and dense-skip) and OOB positive seq IDs stay safe.
     """
     torch.manual_seed(2026)
     dev = torch.device("cuda:0")
@@ -319,8 +319,9 @@ def test_route_lease_pool_binding_interior_remap_and_per_seq_isolation() -> None
             # Plant hot keys in pages 184..186 (currently inside the 16-page window [184..199],
             # so they will ACTUALLY GRADUATE into the middle range when 3 new pages append!)
             for p in (184, 185, 186):
+                hot_scale = 9.0 + 0.5 * (p - 184)
                 k[p * block_size : (p + 1) * block_size] = (
-                    torch.ones(block_size, num_kv_heads, head_dim, device=dev) * 10.0 * g_dir.unsqueeze(0)
+                    torch.ones(block_size, num_kv_heads, head_dim, device=dev) * hot_scale * g_dir.unsqueeze(0)
                 ).to(torch.bfloat16)
             slots = torch.arange(s * max_pages * block_size, (s * max_pages + init_pages) * block_size, dtype=torch.int64, device=dev)
             pool.kv_write_and_index(k, v, slots)
@@ -383,7 +384,7 @@ def test_route_lease_pool_binding_interior_remap_and_per_seq_isolation() -> None
         lease.reset_stats()
         mutated_lp = 150
         mutated_pb = int(bt[0, mutated_lp].item())
-        k_hot = (torch.ones(block_size, num_kv_heads, head_dim, device=dev) * 10.0 * g_dir.unsqueeze(0)).to(torch.bfloat16)
+        k_hot = (torch.ones(block_size, num_kv_heads, head_dim, device=dev) * 11.0 * g_dir.unsqueeze(0)).to(torch.bfloat16)
         pool.kv_write_and_index(
             k_hot, torch.randn_like(k_hot),
             torch.arange(mutated_pb * block_size, (mutated_pb + 1) * block_size, dtype=torch.int64, device=dev),
@@ -426,12 +427,24 @@ def test_route_lease_pool_binding_interior_remap_and_per_seq_isolation() -> None
         st_cow = lease.stats()
         assert st_cow["misses"] == num_kv_heads and st_cow["hits"] == num_kv_heads
 
-        # 6) Undersized max_selected_pages < sink_pages + window_pages stays in bounds
+        # 6) Undersized max_selected_pages (sparse path with dense_threshold_pages=0 + dense-skip)
+        #    and out-of-range positive seq IDs (>= block_tables.size(0)) stay strictly in bounds
         _assert_exact_route_match(
             pool, lease, q, bt, q_seq, q_pos,
-            sink_pages=4, window_pages=16, top_k_pages=24, dense_threshold_pages=44,
+            sink_pages=2, window_pages=4, top_k_pages=8, dense_threshold_pages=0,
             max_selected_pages=10,
         )
+        sel_oob = torch.full((1, num_kv_heads, 16), -1, dtype=torch.int32, device=dev)
+        cnt_oob = torch.full((1, num_kv_heads), -1, dtype=torch.int32, device=dev)
+        pool.select_pages_leased(
+            lease, q[:1], bt[:1],
+            torch.tensor([5], dtype=torch.int32, device=dev),  # seq=5 >= num_seqs=1 and >= max_seqs=2
+            q_pos[:1],
+            sink_pages=2, window_pages=4, top_k_pages=8, dense_threshold_pages=0,
+            selected_logical_pages=sel_oob, selected_counts=cnt_oob,
+        )
+        torch.cuda.synchronize()
+        assert (cnt_oob == 0).all(), f"Expected count=0 for OOB positive seq ID, got {cnt_oob}"
     finally:
         lease.close()
         pool.close()
@@ -538,6 +551,43 @@ def test_route_lease_spec_decode_and_cuda_graph_reanchor_cycle() -> None:
             )
             torch.cuda.synchronize()
             assert _extract_selected_sets(sel_g, cnt_g) == _extract_selected_sets(ref_p, ref_c)
+
+        # Now grow pool selector scratch via a larger eager selection (max_blocks_per_seq * 4),
+        # invalidate the lease, and replay the earlier captured graph on a MISS!
+        # Retired scratch allocations must remain live so the captured graph stays valid.
+        bt_big = torch.arange(pages_per_seq, dtype=torch.int32, device=dev).unsqueeze(0)
+        bt_big = torch.cat([bt_big, torch.full((1, pages_per_seq * 3), -1, dtype=torch.int32, device=dev)], dim=1).contiguous()
+        q_big = q_spec.repeat(4, 1, 1).contiguous()  # 32 queries * 768 max_blocks -> forces scratch growth!
+        q_seq_big = torch.zeros(q_big.size(0), dtype=torch.int32, device=dev)
+        q_pos_big = torch.full((q_big.size(0),), pages_per_seq * block_size - 1, dtype=torch.int32, device=dev)
+        sel_big = torch.full((q_big.size(0), num_kv_heads, max_sel), -1, dtype=torch.int32, device=dev)
+        cnt_big = torch.zeros((q_big.size(0), num_kv_heads), dtype=torch.int32, device=dev)
+        lease.invalidate()
+        pool.select_pages_leased(
+            lease, q_big, bt_big, q_seq_big, q_pos_big,
+            sink_pages=4, window_pages=16, top_k_pages=24, dense_threshold_pages=44,
+            selected_logical_pages=sel_big, selected_counts=cnt_big,
+        )
+        torch.cuda.synchronize()
+
+        lease.invalidate()
+        lease.reset_stats()
+        sel_g.fill_(-1)
+        cnt_g.zero_()
+        q_buf.copy_((q_spec.float() + 0.01 * torch.randn_like(q_spec.float())).to(torch.bfloat16))
+        g.replay()
+        torch.cuda.synchronize()
+        st_after = lease.stats()
+        assert st_after["misses"] == dq * num_kv_heads and st_after["hits"] == 0
+        ref_p2 = torch.full_like(sel_g, -1)
+        ref_c2 = torch.zeros_like(cnt_g)
+        pool.select_pages_universal(
+            q_buf, bt, q_seq, q_pos,
+            sink_pages=4, window_pages=16, top_k_pages=24, dense_threshold_pages=44,
+            selected_logical_pages=ref_p2, selected_counts=ref_c2,
+        )
+        torch.cuda.synchronize()
+        assert _extract_selected_sets(sel_g, cnt_g) == _extract_selected_sets(ref_p2, ref_c2)
     finally:
         lease.close()
         pool.close()

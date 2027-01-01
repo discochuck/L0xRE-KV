@@ -280,8 +280,8 @@ __global__ void l0xre_select_pages_universal_kernel(
     const size_t out_base = (size_t(row) * size_t(num_kv_heads) + size_t(h_kv)) * size_t(max_selected_pages);
     int32_t * my_out = out_pages + out_base;
 
-    const int32_t budget = sink_pages + window_pages + top_k_pages;
-    if (num_pages <= dense_threshold_pages || num_pages <= budget) {
+    const int64_t budget = int64_t(sink_pages) + int64_t(window_pages) + int64_t(top_k_pages);
+    if (num_pages <= dense_threshold_pages || int64_t(num_pages) <= budget) {
         const int32_t emit = min(num_pages, max_selected_pages);
         for (int32_t p = tid; p < emit; p += blockDim.x) {
             my_out[p] = p;
@@ -476,8 +476,8 @@ __global__ void l0xre_lease_check_kernel(
     const size_t out_base = (size_t(row) * size_t(num_kv_heads) + size_t(h_kv)) * size_t(max_selected_pages);
     int32_t * my_out = out_pages + out_base;
 
-    const int32_t budget = sink_pages + window_pages + top_k_pages;
-    if (num_pages <= dense_threshold_pages || num_pages <= budget) {
+    const int64_t budget = int64_t(sink_pages) + int64_t(window_pages) + int64_t(top_k_pages);
+    if (num_pages <= dense_threshold_pages || int64_t(num_pages) <= budget) {
         const int32_t emit = min(num_pages, max_selected_pages);
         for (int32_t p = tid; p < emit; p += blockDim.x) {
             my_out[p] = p;
@@ -1418,6 +1418,35 @@ l0xre_status_t l0xre_route_lease_create(
         int64_t(cfg->max_seqs) * int64_t(pool->cfg.num_kv_heads) > int64_t(INT32_MAX)) {
         return L0XRE_ERR_INVALID_ARG;
     }
+    auto checked_mul_sz = [](size_t a, size_t b, size_t & out) -> bool {
+        if (a != 0u && b > (SIZE_MAX / a)) {
+            return false;
+        }
+        out = a * b;
+        return true;
+    };
+
+    const size_t total_slots = size_t(cfg->max_seqs) * size_t(pool->cfg.num_kv_heads);
+    const size_t chunk_slots = size_t(L0XRE_SELECTOR_Q_CHUNK) * size_t(pool->cfg.num_kv_heads);
+    const size_t max_gqa_sz = size_t(cfg->max_q_heads / pool->cfg.num_kv_heads);
+
+    size_t meta_bytes = 0, anchor_elems = 0, anchor_bytes = 0;
+    size_t lp_elems = 0, lp_bytes = 0, claim_bytes = 0, hit_bytes = 0;
+    size_t cand_elems = 0, cand_score_bytes = 0, cand_page_bytes = 0;
+    if (!checked_mul_sz(total_slots, sizeof(l0xre_lease_slot_meta), meta_bytes) ||
+        !checked_mul_sz(total_slots, max_gqa_sz, anchor_elems) ||
+        !checked_mul_sz(anchor_elems, size_t(pool->cfg.head_dim), anchor_elems) ||
+        !checked_mul_sz(anchor_elems, sizeof(float), anchor_bytes) ||
+        !checked_mul_sz(total_slots, size_t(lease_pages64), lp_elems) ||
+        !checked_mul_sz(lp_elems, sizeof(int32_t), lp_bytes) ||
+        !checked_mul_sz(total_slots, sizeof(uint32_t), claim_bytes) ||
+        !checked_mul_sz(chunk_slots, sizeof(uint8_t), hit_bytes) ||
+        !checked_mul_sz(chunk_slots, size_t(cand_pages64), cand_elems) ||
+        !checked_mul_sz(cand_elems, sizeof(float), cand_score_bytes) ||
+        !checked_mul_sz(cand_elems, sizeof(int32_t), cand_page_bytes)) {
+        return L0XRE_ERR_INVALID_ARG;
+    }
+
     if (cudaSetDevice(pool->cfg.device_id) != cudaSuccess) {
         return L0XRE_ERR_CUDA;
     }
@@ -1435,17 +1464,6 @@ l0xre_status_t l0xre_route_lease_create(
     lease->max_lease_pages = int32_t(lease_pages64);
     lease->max_new_pages = int32_t(new_pages64);
     lease->max_cand_pages = int32_t(cand_pages64);
-
-    const size_t total_slots = size_t(lease->max_seqs) * size_t(lease->num_kv_heads);
-    const size_t chunk_slots = size_t(L0XRE_SELECTOR_Q_CHUNK) * size_t(lease->num_kv_heads);
-
-    const size_t meta_bytes = total_slots * sizeof(l0xre_lease_slot_meta);
-    const size_t anchor_bytes = total_slots * size_t(lease->max_gqa) * size_t(lease->head_dim) * sizeof(float);
-    const size_t lp_bytes = total_slots * size_t(lease->max_lease_pages) * sizeof(int32_t);
-    const size_t claim_bytes = total_slots * sizeof(uint32_t);
-    const size_t hit_bytes = chunk_slots * sizeof(uint8_t);
-    const size_t cand_score_bytes = chunk_slots * size_t(lease->max_cand_pages) * sizeof(float);
-    const size_t cand_page_bytes = chunk_slots * size_t(lease->max_cand_pages) * sizeof(int32_t);
 
     if (cudaMalloc(&lease->meta, meta_bytes) != cudaSuccess ||
         cudaMalloc(&lease->anchor_q, anchor_bytes) != cudaSuccess ||

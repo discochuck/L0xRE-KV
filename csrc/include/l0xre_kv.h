@@ -221,6 +221,7 @@ void           l0xre_route_lease_destroy(l0xre_route_lease_t * lease);
 int32_t        l0xre_route_lease_device_id(const l0xre_route_lease_t * lease);
 
 // Invalidate specific sequence slots (or all slots when d_seq_ids == NULL / num_seqs <= 0).
+// C ABI callers must set the active CUDA device to l0xre_route_lease_device_id(lease).
 l0xre_status_t l0xre_route_lease_invalidate(
         l0xre_route_lease_t * lease,
         const int32_t * d_seq_ids,

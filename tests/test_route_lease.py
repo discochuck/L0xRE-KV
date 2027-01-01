@@ -427,24 +427,46 @@ def test_route_lease_pool_binding_interior_remap_and_per_seq_isolation() -> None
         st_cow = lease.stats()
         assert st_cow["misses"] == num_kv_heads and st_cow["hits"] == num_kv_heads
 
-        # 6) Undersized max_selected_pages (sparse path with dense_threshold_pages=0 + dense-skip)
-        #    and out-of-range positive seq IDs (>= block_tables.size(0)) stay strictly in bounds
+        # 6) Undersized max_selected_pages (both sparse and dense-skip), OOB positive seq IDs
+        #    (isolating num_seqs <= seq < max_seqs), and int32/size_t overflow rejections
         _assert_exact_route_match(
             pool, lease, q, bt, q_seq, q_pos,
             sink_pages=2, window_pages=4, top_k_pages=8, dense_threshold_pages=0,
             max_selected_pages=10,
         )
+        _assert_exact_route_match(
+            pool, lease, q, bt, q_seq, q_pos,
+            sink_pages=4, window_pages=16, top_k_pages=24, dense_threshold_pages=44,
+            max_selected_pages=10,
+        )
         sel_oob = torch.full((1, num_kv_heads, 16), -1, dtype=torch.int32, device=dev)
         cnt_oob = torch.full((1, num_kv_heads), -1, dtype=torch.int32, device=dev)
+        # seq=1 is a valid lease slot (< max_seqs=2) but >= bt[:1].size(0)=1 -> isolates num_seqs check!
         pool.select_pages_leased(
             lease, q[:1], bt[:1],
-            torch.tensor([5], dtype=torch.int32, device=dev),  # seq=5 >= num_seqs=1 and >= max_seqs=2
+            torch.tensor([1], dtype=torch.int32, device=dev),
             q_pos[:1],
             sink_pages=2, window_pages=4, top_k_pages=8, dense_threshold_pages=0,
             selected_logical_pages=sel_oob, selected_counts=cnt_oob,
         )
         torch.cuda.synchronize()
-        assert (cnt_oob == 0).all(), f"Expected count=0 for OOB positive seq ID, got {cnt_oob}"
+        assert (cnt_oob == 0).all(), f"Expected count=0 for seq >= num_seqs, got {cnt_oob}"
+
+        # Reject Python int64 budget narrowing and size_t lease allocation overflow
+        with pytest.raises(RuntimeError):
+            pool.select_pages_leased(
+                lease, q[:1], bt[:1], q_seq[:1], q_pos[:1],
+                sink_pages=2, window_pages=4, top_k_pages=(1 << 32) + 1, dense_threshold_pages=0,
+                selected_logical_pages=sel_oob, selected_counts=cnt_oob,
+            )
+        with pytest.raises(RuntimeError):
+            pool.create_route_lease(L0xRERouteLeaseConfig(
+                max_seqs=8_418_244,
+                max_q_heads=2_139_923_540,  # multiple of num_kv_heads=2; anchor_bytes overflows size_t
+                max_top_k_pages=16,
+                slack_pages=16,
+                max_new_pages=8,
+            ))
     finally:
         lease.close()
         pool.close()
@@ -637,18 +659,35 @@ def test_route_lease_straddling_tie_falls_back_to_stock() -> None:
         q_pos = torch.tensor([pages_per_seq * block_size - 1], dtype=torch.int32, device=dev)
 
         # Call 1: anchor with top_k_pages=8 -> 6 strictly-above + 6 tied at 4.0 -> straddles cutoff!
-        _assert_exact_route_match(
-            pool, lease, q, bt, q_seq, q_pos,
+        max_sel = 4 + 16 + 8
+        got_p = torch.full((1, num_kv_heads, max_sel), -1, dtype=torch.int32, device=dev)
+        got_c = torch.zeros((1, num_kv_heads), dtype=torch.int32, device=dev)
+        pool.select_pages_leased(
+            lease, q, bt, q_seq, q_pos,
             sink_pages=4, window_pages=16, top_k_pages=8, dense_threshold_pages=28,
+            selected_logical_pages=got_p, selected_counts=got_c,
         )
         # Call 2: exact same query; lease sees straddling tie (6 + 6 = 12 > 8) and MUST fall back!
         lease.reset_stats()
-        _assert_exact_route_match(
-            pool, lease, q, bt, q_seq, q_pos,
+        got_p.fill_(-1)
+        got_c.zero_()
+        pool.select_pages_leased(
+            lease, q, bt, q_seq, q_pos,
             sink_pages=4, window_pages=16, top_k_pages=8, dense_threshold_pages=28,
+            selected_logical_pages=got_p, selected_counts=got_c,
         )
+        torch.cuda.synchronize()
         st = lease.stats()
         assert st["hits"] == 0 and st["misses"] == 1, f"expected straddling tie fallback, got {st}"
+        # Verify returned set is a valid top-8 selection (all 6 strictly-above + 2 from tied cutoff set)
+        assert int(got_c[0, 0].item()) == max_sel
+        sel_set = set(got_p[0, 0, :max_sel].tolist())
+        assert len(sel_set) == max_sel
+        assert set(range(0, 4)).issubset(sel_set)
+        assert set(range(pages_per_seq - 16, pages_per_seq)).issubset(sel_set)
+        mid_sel = sel_set - set(range(0, 4)) - set(range(pages_per_seq - 16, pages_per_seq))
+        assert set(range(10, 16)).issubset(mid_sel)
+        assert (mid_sel - set(range(10, 16))).issubset(set(range(16, 22)))
     finally:
         lease.close()
         pool.close()

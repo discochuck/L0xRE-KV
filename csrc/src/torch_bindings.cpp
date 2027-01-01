@@ -339,14 +339,14 @@ void py_select_pages_leased(
     const at::cuda::CUDAGuard device_guard(dev);
 
     l0xre_select_params_t params{};
-    params.num_queries = int32_t(query.size(0));
-    params.num_q_heads = int32_t(query.size(1));
-    params.max_blocks_per_seq = int32_t(block_tables.size(1));
-    params.sink_pages = int32_t(sink_pages);
-    params.window_pages = int32_t(window_pages);
-    params.top_k_pages = int32_t(top_k_pages);
-    params.dense_threshold_pages = int32_t(dense_threshold_pages);
-    params.max_selected_pages = int32_t(selected_logical_pages.size(2));
+    params.num_queries = checked_i32_lease(query.size(0), "num_queries");
+    params.num_q_heads = checked_i32_lease(query.size(1), "num_q_heads");
+    params.max_blocks_per_seq = checked_i32_lease(block_tables.size(1), "max_blocks_per_seq");
+    params.sink_pages = checked_i32_lease(sink_pages, "sink_pages");
+    params.window_pages = checked_i32_lease(window_pages, "window_pages");
+    params.top_k_pages = checked_i32_lease(top_k_pages, "top_k_pages");
+    params.dense_threshold_pages = checked_i32_lease(dense_threshold_pages, "dense_threshold_pages");
+    params.max_selected_pages = checked_i32_lease(selected_logical_pages.size(2), "max_selected_pages");
 
     TORCH_CHECK(block_tables.size(0) > 0, "block_tables must have at least 1 sequence row");
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
@@ -355,7 +355,7 @@ void py_select_pages_leased(
             pool,
             lease,
             query.data_ptr(),
-            int32_t(query.stride(0)),
+            checked_i32_lease(query.stride(0), "query.stride(0)"),
             block_tables.data_ptr<int32_t>(),
             checked_i32_lease(block_tables.size(0), "block_tables.size(0)"),
             query_seq_idx.data_ptr<int32_t>(),

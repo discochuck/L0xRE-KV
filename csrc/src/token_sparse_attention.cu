@@ -4,6 +4,7 @@
 // Supports native sparse indexers: Qwen4 QSA, DeepSeek DSA, Inkling-2, MiniMax M3.
 
 #include "l0xre_internal.cuh"
+#include "wavefit_splitk.cuh"
 
 #include <algorithm>
 #include <cfloat>
@@ -1894,38 +1895,49 @@ l0xre_status_t l0xre_paged_token_sparse_attention_bf16(
         const int32_t base_ctas = pool->cfg.num_kv_heads * q_tiles * params->num_queries;
         const int32_t eff_cr = params->compress_ratio > 1 ? params->compress_ratio : 1;
         const int32_t eff_topk = params->topk_width * eff_cr;
+        const int32_t work_tiles = (eff_topk + 15) / 16; // 16-token tiles
         // Keep multi-user decode / spec-decode batches (e.g. B=1..32 x K=4 -> nq<=128)
-        // on high-occupancy Split-K fattn rather than falling into Q-tiled prefill
+        // on high-occupancy Split-K rather than falling into Q-tiled prefill
         // (which launches too few CTAs and overflows its hash table across distinct reqs).
         if (eff_cr > 1 && d_valid_counts != nullptr && params->num_queries >= 2 &&
             params->spec_tile_q != 1 && params->num_queries <= 256 && eff_topk >= 512) {
             const int32_t tile_q = (params->spec_tile_q >= 2 && params->spec_tile_q <= SPEC_QT)
                 ? params->spec_tile_q
                 : SPEC_QT;
+            const int32_t tc_q_tiles = (gqa + PREFILL_TC_NWARPS - 1) / PREFILL_TC_NWARPS;
             const int32_t nqt = (params->num_queries + tile_q - 1) / tile_q;
-            if (nqt <= 1) {
-                k_splits = 64;
-            } else if (nqt <= 4) {
-                k_splits = 32;
-            } else if (nqt <= 20) {
-                k_splits = 16;
-            } else if (nqt <= 32) {
-                k_splits = 8;
-            } else {
-                k_splits = 4;
-            }
-        } else if (params->num_queries <= 4 && eff_topk >= 512) {
-            k_splits = 32;
-        } else if (params->num_queries <= 8 && eff_topk >= 512) {
-            k_splits = 16;
-        } else if (params->num_queries <= 128 && eff_topk >= 512) {
-            k_splits = (base_ctas <= 512) ? 8 : 4;
-        } else if (base_ctas <= 64 && eff_topk >= 256) {
-            k_splits = 4;
-        } else if (base_ctas <= 256 && eff_topk >= 128) {
-            k_splits = 2;
-        } else {
+            const int32_t spec_base_ctas = pool->cfg.num_kv_heads * tc_q_tiles * nqt;
+            const int32_t wave_cap = pool->wave_cap_spec > 0
+                ? pool->wave_cap_spec
+                : (std::max<int32_t>(1, pool->sm_count) * 2);
+            const int32_t wf = l0xre_wavefit_select_splits_impl(
+                spec_base_ctas,
+                work_tiles,
+                4,
+                MAX_TOK_SPLIT_K,
+                wave_cap,
+                1,
+                1.0f,
+                2.5f,
+                0.12f);
+            // Preserve Split-K >= 2 (pow2) routing into spec_qtiled_splitk_kernel
+            k_splits = std::max<int32_t>(2, wf);
+        } else if (params->num_queries > 256 && eff_cr > 1 && d_valid_counts != nullptr) {
             k_splits = 1;
+        } else {
+            const int32_t wave_cap = pool->wave_cap_tok > 0
+                ? pool->wave_cap_tok
+                : (std::max<int32_t>(1, pool->sm_count) * 4);
+            k_splits = l0xre_wavefit_select_splits_impl(
+                base_ctas,
+                work_tiles,
+                4,
+                MAX_TOK_SPLIT_K,
+                wave_cap,
+                0,
+                1.0f,
+                2.5f,
+                0.12f);
         }
     }
     k_splits = std::max(1, std::min(MAX_TOK_SPLIT_K, k_splits));
@@ -1979,3 +1991,62 @@ l0xre_status_t l0xre_paged_token_sparse_attention_bf16(
 }
 
 } // extern "C"
+
+namespace {
+
+template <int HEAD_DIM, l0xre_kv_format_t FMT, bool HOT_ENABLED>
+int32_t query_tok_bpsm(bool spec_qtiled) {
+    int bpsm = 0;
+    cudaError_t err = spec_qtiled
+        ? cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+            &bpsm,
+            l0xre_paged_token_sparse_spec_qtiled_splitk_kernel<HEAD_DIM, FMT, HOT_ENABLED>,
+            32 * PREFILL_TC_NWARPS,
+            0)
+        : cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+            &bpsm,
+            l0xre_paged_token_sparse_fattn_kernel<HEAD_DIM, FMT, HOT_ENABLED, true>,
+            32 * TOK_NWARPS,
+            0);
+    if (err != cudaSuccess || bpsm <= 0) {
+        (void) cudaGetLastError();
+        return spec_qtiled ? 2 : 4;
+    }
+    return bpsm;
+}
+
+template <int HEAD_DIM, l0xre_kv_format_t FMT>
+int32_t query_tok_bpsm_hot(bool hot, bool spec_qtiled) {
+    return hot ? query_tok_bpsm<HEAD_DIM, FMT, true>(spec_qtiled)
+               : query_tok_bpsm<HEAD_DIM, FMT, false>(spec_qtiled);
+}
+
+template <int HEAD_DIM>
+int32_t query_tok_bpsm_fmt(l0xre_kv_format_t fmt, bool hot, bool spec_qtiled) {
+    switch (fmt) {
+        case L0XRE_KV_FMT_BF16:         return query_tok_bpsm_hot<HEAD_DIM, L0XRE_KV_FMT_BF16>(hot, spec_qtiled);
+        case L0XRE_KV_FMT_FP8_E4M3:     return query_tok_bpsm_hot<HEAD_DIM, L0XRE_KV_FMT_FP8_E4M3>(hot, spec_qtiled);
+        case L0XRE_KV_FMT_Q4_0:         return query_tok_bpsm_hot<HEAD_DIM, L0XRE_KV_FMT_Q4_0>(hot, spec_qtiled);
+        case L0XRE_KV_FMT_NVFP4:        return query_tok_bpsm_hot<HEAD_DIM, L0XRE_KV_FMT_NVFP4>(hot, spec_qtiled);
+        case L0XRE_KV_FMT_NVFP4_SCALED: return query_tok_bpsm_hot<HEAD_DIM, L0XRE_KV_FMT_NVFP4_SCALED>(hot, spec_qtiled);
+        default:                        return spec_qtiled ? 2 : 4;
+    }
+}
+
+} // namespace
+
+int32_t l0xre_query_token_attn_wave_capacity(const l0xre_layer_pool_t * pool, bool spec_qtiled) {
+    if (!pool) {
+        return spec_qtiled ? 128 : 256;
+    }
+    const int32_t sms = std::max<int32_t>(1, pool->sm_count);
+    const bool hot = (pool->hot_blocks > 0);
+    int32_t bpsm = spec_qtiled ? 2 : 4;
+    switch (pool->cfg.head_dim) {
+        case 64:  bpsm = query_tok_bpsm_fmt<64>(pool->cfg.kv_format, hot, spec_qtiled); break;
+        case 128: bpsm = query_tok_bpsm_fmt<128>(pool->cfg.kv_format, hot, spec_qtiled); break;
+        case 256: bpsm = query_tok_bpsm_fmt<256>(pool->cfg.kv_format, hot, spec_qtiled); break;
+        default:  bpsm = spec_qtiled ? 2 : 4; break;
+    }
+    return sms * std::max<int32_t>(1, bpsm);
+}

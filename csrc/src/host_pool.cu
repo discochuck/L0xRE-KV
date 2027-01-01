@@ -3,6 +3,7 @@
 // and 4-way set-associative VRAM hot cache lifecycle.
 
 #include "l0xre_internal.cuh"
+#include "wavefit_splitk.cuh"
 
 #include <algorithm>
 #include <atomic>
@@ -448,6 +449,25 @@ int32_t l0xre_has_native_fp4_ptx(int32_t device_id) {
     return h_flag;
 }
 
+int32_t l0xre_wavefit_select_splits(
+        int32_t base_ctas,
+        int32_t work_units,
+        int32_t min_work_per_split,
+        int32_t max_splits,
+        int32_t wave_capacity_ctas,
+        int32_t require_pow2) {
+    return l0xre_wavefit_select_splits_impl(
+        base_ctas,
+        work_units,
+        min_work_per_split,
+        max_splits,
+        wave_capacity_ctas,
+        require_pow2,
+        1.0f,
+        2.5f,
+        0.12f);
+}
+
 size_t l0xre_kv_head_row_bytes(l0xre_kv_format_t fmt, int32_t head_dim) {
     switch (fmt) {
         case L0XRE_KV_FMT_BF16:
@@ -595,6 +615,17 @@ l0xre_status_t l0xre_layer_pool_create(const l0xre_layer_config_t * cfg, l0xre_l
         pool->stats_host = nullptr;
         pool->total_vram_bytes += sizeof(l0xre_hot_stats_t);
     }
+
+    // Cache GPU SM count & compiled attention kernel wave capacities once for WaveFit auto Split-K
+    int sm_cnt = 0;
+    if (cudaDeviceGetAttribute(&sm_cnt, cudaDevAttrMultiProcessorCount, cfg->device_id) != cudaSuccess || sm_cnt <= 0) {
+        (void) cudaGetLastError();
+        sm_cnt = 64;
+    }
+    pool->sm_count = sm_cnt;
+    pool->wave_cap_sparse = l0xre_query_sparse_attn_wave_capacity(pool);
+    pool->wave_cap_tok = l0xre_query_token_attn_wave_capacity(pool, false);
+    pool->wave_cap_spec = l0xre_query_token_attn_wave_capacity(pool, true);
 
     *out_pool = pool;
     return L0XRE_OK;

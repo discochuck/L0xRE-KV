@@ -74,6 +74,12 @@ struct l0xre_layer_pool {
     size_t   selector_scores_cap_floats = 0;
 
     size_t total_vram_bytes = 0;
+
+    // Hardware wave-capacity metadata cached once at pool creation for WaveFit auto Split-K
+    int32_t sm_count = 0;
+    int32_t wave_cap_sparse = 0;
+    int32_t wave_cap_tok = 0;
+    int32_t wave_cap_spec = 0;
 };
 
 __host__ __device__ __forceinline__ size_t l0xre_align16(size_t n) {
@@ -490,3 +496,7 @@ __device__ __forceinline__ int32_t l0xre_probe_hot_page(
 
 // Launch the shared compact deferred-promotion pass on stream.
 l0xre_status_t l0xre_launch_hot_promote_compact(l0xre_layer_pool_t * pool, cudaStream_t stream);
+
+// Query active CTA wave capacity (sm_count * blocks_per_sm) for the pool's compiled attention kernels.
+int32_t l0xre_query_sparse_attn_wave_capacity(const l0xre_layer_pool_t * pool);
+int32_t l0xre_query_token_attn_wave_capacity(const l0xre_layer_pool_t * pool, bool spec_qtiled);

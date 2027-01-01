@@ -32,6 +32,22 @@ bool py_has_native_fp4_ptx(int64_t device_id) {
     return l0xre_has_native_fp4_ptx(int32_t(device_id)) != 0;
 }
 
+int64_t py_wavefit_select_splits(
+        int64_t base_ctas,
+        int64_t work_units,
+        int64_t min_work_per_split,
+        int64_t max_splits,
+        int64_t wave_capacity_ctas,
+        bool require_pow2) {
+    return int64_t(l0xre_wavefit_select_splits(
+        int32_t(base_ctas),
+        int32_t(work_units),
+        int32_t(min_work_per_split),
+        int32_t(max_splits),
+        int32_t(wave_capacity_ctas),
+        require_pow2 ? 1 : 0));
+}
+
 int64_t py_create_layer_pool(
         int64_t device_id,
         int64_t num_blocks,
@@ -749,6 +765,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("expand_query_metadata", &py_expand_query_metadata, "Expand vLLM query_start_loc + seq_lens on GPU");
     m.def("kv_page_bytes", &py_kv_page_bytes, "Byte size of one physical KV page for a given format");
     m.def("has_native_fp4_ptx", &py_has_native_fp4_ptx, py::arg("device_id") = 0, "Return True if Blackwell native FP4 PTX is compiled and active on device");
+    m.def(
+        "wavefit_select_splits",
+        &py_wavefit_select_splits,
+        py::arg("base_ctas"),
+        py::arg("work_units"),
+        py::arg("min_work_per_split") = 4,
+        py::arg("max_splits") = 64,
+        py::arg("wave_capacity_ctas") = 256,
+        py::arg("require_pow2") = false,
+        "WaveFit (arXiv:2612.48034) wave-aware Split-K selector");
     m.def("ple_cache_create", &py_ple_cache_create, "Create 4-way host-RAM cache + parallel pread engine for PLE rows");
     m.def("ple_cache_destroy", &py_ple_cache_destroy, "Destroy PLE host-RAM cache");
     m.def("ple_cache_read_rows", &py_ple_cache_read_rows, "Read PLE rows via C++ 4-way host-RAM cache + parallel pread");

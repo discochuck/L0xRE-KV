@@ -59,16 +59,42 @@ l0xre_status_t acquire_shared_splitk(
         size_t & out_new_vram_bytes) {
     out_new_vram_bytes = 0;
     std::lock_guard<std::mutex> lk(g_splitk_mutex);
+    const bool existed = (g_splitk_arenas.find(device_id) != g_splitk_arenas.end());
     DeviceSplitKArena & a = g_splitk_arenas[device_id];
     const size_t prev_bytes = a.o_cap * sizeof(float) + a.ml_cap * sizeof(float2);
-    bool grew = false;
+
+    // Stage both replacement allocations before publishing either so partial OOM never
+    // strands device memory or leaves a zero-reference arena entry holding live buffers.
+    float * new_o = nullptr;
+    size_t alloc_o = a.o_cap;
     if (need_o > a.o_cap) {
-        const size_t alloc_o = std::max(need_o, a.o_cap * 2u);
-        float * new_o = nullptr;
+        alloc_o = std::max(need_o, a.o_cap * 2u);
         if (cudaMalloc(&new_o, alloc_o * sizeof(float)) != cudaSuccess) {
             (void) cudaGetLastError();
+            if (!existed && a.ref_count == 0) {
+                g_splitk_arenas.erase(device_id);
+            }
             return L0XRE_ERR_OOM_DEVICE;
         }
+    }
+    float2 * new_ml = nullptr;
+    size_t alloc_ml = a.ml_cap;
+    if (need_ml > a.ml_cap) {
+        alloc_ml = std::max(need_ml, a.ml_cap * 2u);
+        if (cudaMalloc(&new_ml, alloc_ml * sizeof(float2)) != cudaSuccess) {
+            (void) cudaGetLastError();
+            if (new_o) {
+                (void) cudaFree(new_o);
+            }
+            if (!existed && a.ref_count == 0) {
+                g_splitk_arenas.erase(device_id);
+            }
+            return L0XRE_ERR_OOM_DEVICE;
+        }
+    }
+
+    bool grew = false;
+    if (new_o) {
         if (a.o) {
             a.retired_allocs.push_back(a.o);
         }
@@ -76,16 +102,7 @@ l0xre_status_t acquire_shared_splitk(
         a.o_cap = alloc_o;
         grew = true;
     }
-    if (need_ml > a.ml_cap) {
-        const size_t alloc_ml = std::max(need_ml, a.ml_cap * 2u);
-        float2 * new_ml = nullptr;
-        if (cudaMalloc(&new_ml, alloc_ml * sizeof(float2)) != cudaSuccess) {
-            (void) cudaGetLastError();
-            if (grew) {
-                sync_attached_splitk_pools_locked(a);
-            }
-            return L0XRE_ERR_OOM_DEVICE;
-        }
+    if (new_ml) {
         if (a.ml) {
             a.retired_allocs.push_back(a.ml);
         }
@@ -794,27 +811,36 @@ l0xre_status_t l0xre_ensure_splitk_scratch(
     }
     std::lock_guard<std::mutex> lk(g_splitk_mutex);
     DeviceSplitKArena & a = g_splitk_arenas[pool->cfg.device_id];
+    // Stage both replacement allocations before mutating the shared arena
+    float * new_o = nullptr;
+    size_t alloc_floats = a.o_cap;
     if (need_o_floats > a.o_cap) {
-        const size_t alloc_floats = std::max(need_o_floats, std::max(a.o_cap * 2u, need_o_floats + (need_o_floats >> 2)));
-        float * new_o = nullptr;
+        alloc_floats = std::max(need_o_floats, std::max(a.o_cap * 2u, need_o_floats + (need_o_floats >> 2)));
         if (cudaMalloc(&new_o, alloc_floats * sizeof(float)) != cudaSuccess) {
             (void) cudaGetLastError();
             return L0XRE_ERR_OOM_DEVICE;
         }
+    }
+    float2 * new_ml = nullptr;
+    size_t alloc_elems = a.ml_cap;
+    if (need_ml_elems > a.ml_cap) {
+        alloc_elems = std::max(need_ml_elems, std::max(a.ml_cap * 2u, need_ml_elems + (need_ml_elems >> 2)));
+        if (cudaMalloc(&new_ml, alloc_elems * sizeof(float2)) != cudaSuccess) {
+            (void) cudaGetLastError();
+            if (new_o) {
+                (void) cudaFree(new_o);
+            }
+            return L0XRE_ERR_OOM_DEVICE;
+        }
+    }
+    if (new_o) {
         if (a.o) {
             a.retired_allocs.push_back(a.o);
         }
         a.o = new_o;
         a.o_cap = alloc_floats;
     }
-    if (need_ml_elems > a.ml_cap) {
-        const size_t alloc_elems = std::max(need_ml_elems, std::max(a.ml_cap * 2u, need_ml_elems + (need_ml_elems >> 2)));
-        float2 * new_ml = nullptr;
-        if (cudaMalloc(&new_ml, alloc_elems * sizeof(float2)) != cudaSuccess) {
-            (void) cudaGetLastError();
-            sync_attached_splitk_pools_locked(a);
-            return L0XRE_ERR_OOM_DEVICE;
-        }
+    if (new_ml) {
         if (a.ml) {
             a.retired_allocs.push_back(a.ml);
         }

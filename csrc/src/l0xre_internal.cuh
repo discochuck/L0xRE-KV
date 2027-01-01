@@ -60,12 +60,11 @@ struct l0xre_layer_pool {
     __half * k_min = nullptr;
     __half * k_max = nullptr;
 
-    // Landmark mutation tracking for certified route leases (allocated when landmarks enabled):
-    // lm_block_frozen[b] == 1 indicates block b is referenced by an anchored middle range;
-    // any subsequent kv_write_and_index or copy_blocks touching block b clears the flag
-    // and atomically increments *lm_epoch on GPU (zero CPU sync).
-    uint32_t *           lm_block_frozen = nullptr; // [num_blocks]
-    unsigned long long * lm_epoch = nullptr;        // [1]
+    // Per-block landmark version counter for certified route leases (allocated when landmarks enabled).
+    // Monotonically incremented on kv_write_and_index / copy_blocks touching block b so leases
+    // verify exact (block_id, version) integrity per sequence without global cross-sequence churn.
+    uint32_t * lm_block_ver = nullptr; // [num_blocks]
+    uint64_t   pool_uid = 0;           // Unique monotonic identity binding leases to this pool
 
     // Zero-copy mapped stats struct
     l0xre_hot_stats_t * stats_host = nullptr;

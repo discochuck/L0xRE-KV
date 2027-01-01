@@ -63,6 +63,7 @@ class L0xRERouteLease:
     """Owns device-resident certified sparse-route lease state (Rebase / Lease)."""
 
     def __init__(self, pool: L0xRELayerPool, cfg: L0xRERouteLeaseConfig) -> None:
+        self._pool = pool
         self.cfg = cfg
         self._handle: int = int(
             _C.route_lease_create(

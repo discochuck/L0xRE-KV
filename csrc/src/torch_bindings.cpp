@@ -5,6 +5,7 @@
 #include "ple_fast_gather.h"
 
 #include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
 #include <torch/extension.h>
 
 #include <cstdint>
@@ -283,13 +284,44 @@ void py_select_pages_leased(
         torch::Tensor & selected_counts) {
     auto * pool = reinterpret_cast<l0xre_layer_pool_t *>(pool_handle);
     auto * lease = reinterpret_cast<l0xre_route_lease_t *>(lease_handle);
+    TORCH_CHECK(pool != nullptr && lease != nullptr, "null pool or lease handle");
     TORCH_CHECK(query.is_cuda() && query.dtype() == torch::kBFloat16 && query.dim() == 3, "query must be 3D bf16 CUDA");
     TORCH_CHECK(query.stride(1) == query.size(2) && query.stride(2) == 1, "query last two dims must be contiguous");
-    TORCH_CHECK(block_tables.is_cuda() && block_tables.dtype() == torch::kInt32 && block_tables.is_contiguous());
-    TORCH_CHECK(query_seq_idx.is_cuda() && query_seq_idx.dtype() == torch::kInt32 && query_seq_idx.is_contiguous());
-    TORCH_CHECK(query_positions.is_cuda() && query_positions.dtype() == torch::kInt32 && query_positions.is_contiguous());
-    TORCH_CHECK(selected_logical_pages.is_cuda() && selected_logical_pages.dtype() == torch::kInt32 && selected_logical_pages.is_contiguous());
-    TORCH_CHECK(selected_counts.is_cuda() && selected_counts.dtype() == torch::kInt32 && selected_counts.is_contiguous());
+    TORCH_CHECK(block_tables.is_cuda() && block_tables.dtype() == torch::kInt32 && block_tables.is_contiguous() && block_tables.dim() == 2);
+    TORCH_CHECK(query_seq_idx.is_cuda() && query_seq_idx.dtype() == torch::kInt32 &&
+                query_seq_idx.is_contiguous() && query_seq_idx.dim() == 1,
+                "query_seq_idx must be 1D contiguous int32 CUDA");
+    TORCH_CHECK(query_positions.is_cuda() && query_positions.dtype() == torch::kInt32 &&
+                query_positions.is_contiguous() && query_positions.dim() == 1,
+                "query_positions must be 1D contiguous int32 CUDA");
+    TORCH_CHECK(selected_logical_pages.is_cuda() && selected_logical_pages.dtype() == torch::kInt32 &&
+                selected_logical_pages.is_contiguous() && selected_logical_pages.dim() == 3);
+    TORCH_CHECK(selected_counts.is_cuda() && selected_counts.dtype() == torch::kInt32 &&
+                selected_counts.is_contiguous() && selected_counts.dim() == 2);
+    l0xre_layer_config_t pcfg{};
+    check_status(l0xre_layer_pool_get_config(pool, &pcfg), "l0xre_layer_pool_get_config");
+    const auto dev = query.device();
+    TORCH_CHECK(dev.index() == pcfg.device_id,
+                "query device does not match pool device_id");
+    TORCH_CHECK(block_tables.device() == dev && query_seq_idx.device() == dev &&
+                query_positions.device() == dev && selected_logical_pages.device() == dev &&
+                selected_counts.device() == dev,
+                "all tensors must reside on the same CUDA device");
+    TORCH_CHECK(query.size(2) == pcfg.head_dim,
+                "query head_dim does not match pool head_dim");
+    TORCH_CHECK(selected_logical_pages.size(1) == pcfg.num_kv_heads &&
+                selected_counts.size(1) == pcfg.num_kv_heads,
+                "selected_logical_pages/selected_counts dim 1 must equal pool num_kv_heads");
+    TORCH_CHECK(query.stride(0) >= query.size(1) * query.size(2),
+                "query outer stride must be at least num_q_heads * head_dim");
+    TORCH_CHECK(query_seq_idx.numel() >= query.size(0) && query_positions.numel() >= query.size(0),
+                "query_seq_idx/query_positions shorter than num_queries");
+    TORCH_CHECK(selected_logical_pages.size(0) >= query.size(0) && selected_counts.size(0) >= query.size(0),
+                "selected_logical_pages/selected_counts dim 0 shorter than num_queries");
+    TORCH_CHECK(sink_pages >= 0 && window_pages >= 0 && top_k_pages >= 0 && dense_threshold_pages >= 0,
+                "page budgets must be non-negative");
+
+    const at::cuda::CUDAGuard device_guard(dev);
 
     l0xre_select_params_t params{};
     params.num_queries = int32_t(query.size(0));

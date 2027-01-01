@@ -19,6 +19,7 @@
 namespace {
 
 std::atomic<size_t> g_total_pinned_host_bytes{0};
+std::atomic<uint64_t> g_next_pool_uid{1};
 
 // Reference-counted per-device shared Split-K scratch arena:
 // All attention layers on a device execute sequentially on the model's forward stream,
@@ -352,8 +353,7 @@ __global__ void l0xre_copy_blocks_kernel(
         int32_t hot_ways,
         __half * __restrict__ k_min,
         __half * __restrict__ k_max,
-        uint32_t * __restrict__ lm_block_frozen,
-        unsigned long long * __restrict__ lm_epoch) {
+        uint32_t * __restrict__ lm_block_ver) {
     const int32_t pair_idx = blockIdx.x;
     if (pair_idx >= num_pairs) {
         return;
@@ -369,8 +369,8 @@ __global__ void l0xre_copy_blocks_kernel(
     __shared__ int32_t s_src_hot;
     __shared__ int32_t s_dst_hot;
     if (threadIdx.x == 0) {
-        if (lm_block_frozen && lm_epoch && atomicExch(&lm_block_frozen[dst_blk], 0u) != 0u) {
-            atomicAdd(lm_epoch, 1ULL);
+        if (lm_block_ver) {
+            atomicAdd(&lm_block_ver[dst_blk], 1u);
         }
         s_src_hot = l0xre_find_hot_slot_ro(hot_tags, src_blk, pin_blocks, num_sets, hot_ways);
         s_dst_hot = l0xre_find_hot_slot_ro(hot_tags, dst_blk, pin_blocks, num_sets, hot_ways);
@@ -497,6 +497,7 @@ l0xre_status_t l0xre_layer_pool_create(const l0xre_layer_config_t * cfg, l0xre_l
     }
 
     auto * pool = new l0xre_layer_pool();
+    pool->pool_uid = g_next_pool_uid.fetch_add(1ULL, std::memory_order_relaxed);
     pool->cfg = *cfg;
     pool->head_row_bytes = row_b;
     pool->page_bytes = l0xre_kv_page_bytes(cfg->kv_format, cfg->block_size, cfg->num_kv_heads, cfg->head_dim);
@@ -557,11 +558,10 @@ l0xre_status_t l0xre_layer_pool_create(const l0xre_layer_config_t * cfg, l0xre_l
     if (cfg->enable_landmarks) {
         const size_t lm_elems = size_t(cfg->num_blocks) * size_t(cfg->num_kv_heads) * size_t(cfg->head_dim);
         const size_t lm_bytes = lm_elems * sizeof(__half);
-        const size_t frozen_bytes = size_t(cfg->num_blocks) * sizeof(uint32_t);
+        const size_t ver_bytes = size_t(cfg->num_blocks) * sizeof(uint32_t);
         if (cudaMalloc(&pool->k_min, lm_bytes) != cudaSuccess ||
             cudaMalloc(&pool->k_max, lm_bytes) != cudaSuccess ||
-            cudaMalloc(&pool->lm_block_frozen, frozen_bytes) != cudaSuccess ||
-            cudaMalloc(&pool->lm_epoch, sizeof(unsigned long long)) != cudaSuccess) {
+            cudaMalloc(&pool->lm_block_ver, ver_bytes) != cudaSuccess) {
             (void) cudaGetLastError();
             l0xre_layer_pool_destroy(pool);
             return L0XRE_ERR_OOM_DEVICE;
@@ -569,11 +569,9 @@ l0xre_status_t l0xre_layer_pool_create(const l0xre_layer_config_t * cfg, l0xre_l
         const int threads = 256;
         const int blocks = int((lm_elems + threads - 1) / threads);
         l0xre_init_landmarks_kernel<<<blocks, threads>>>(pool->k_min, pool->k_max, lm_elems);
-        (void) cudaMemset(pool->lm_block_frozen, 0, frozen_bytes);
-        const unsigned long long init_epoch = 1ULL;
-        (void) cudaMemcpy(pool->lm_epoch, &init_epoch, sizeof(unsigned long long), cudaMemcpyHostToDevice);
+        (void) cudaMemset(pool->lm_block_ver, 0, ver_bytes);
         (void) cudaDeviceSynchronize();
-        pool->total_vram_bytes += 2 * lm_bytes + frozen_bytes + sizeof(unsigned long long);
+        pool->total_vram_bytes += 2 * lm_bytes + ver_bytes;
     }
 
     // Acquire per-device shared Split-K scratch arena ONCE at pool creation so CUDA graph
@@ -625,8 +623,7 @@ void l0xre_layer_pool_destroy(l0xre_layer_pool_t * pool) {
     if (pool->promote_blocks) (void) cudaFree(pool->promote_blocks);
     if (pool->k_min)          (void) cudaFree(pool->k_min);
     if (pool->k_max)          (void) cudaFree(pool->k_max);
-    if (pool->lm_block_frozen)(void) cudaFree(pool->lm_block_frozen);
-    if (pool->lm_epoch)       (void) cudaFree(pool->lm_epoch);
+    if (pool->lm_block_ver)   (void) cudaFree(pool->lm_block_ver);
     if (pool->splitk_o || pool->splitk_ml) {
         release_shared_splitk(pool->cfg.device_id);
         pool->splitk_o = nullptr;
@@ -698,6 +695,15 @@ l0xre_status_t l0xre_layer_pool_invalidate_blocks(
     return cudaGetLastError() == cudaSuccess ? L0XRE_OK : L0XRE_ERR_CUDA;
 }
 
+l0xre_status_t l0xre_layer_pool_get_config(
+        const l0xre_layer_pool_t * pool, l0xre_layer_config_t * out_cfg) {
+    if (!pool || !out_cfg) {
+        return L0XRE_ERR_INVALID_ARG;
+    }
+    *out_cfg = pool->cfg;
+    return L0XRE_OK;
+}
+
 l0xre_status_t l0xre_layer_pool_copy_blocks(
         l0xre_layer_pool_t * pool,
         const int32_t * d_src_blocks,
@@ -721,7 +727,7 @@ l0xre_status_t l0xre_layer_pool_copy_blocks(
             pool->hot_k, pool->hot_v, pool->hot_tags,
             pool->pin_blocks, pool->num_sets, pool->hot_ways,
             pool->k_min, pool->k_max,
-            pool->lm_block_frozen, pool->lm_epoch);
+            pool->lm_block_ver);
     return cudaGetLastError() == cudaSuccess ? L0XRE_OK : L0XRE_ERR_CUDA;
 }
 

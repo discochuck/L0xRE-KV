@@ -1,5 +1,6 @@
 # Copyright (c) 2026 L0xRE. SPDX-License-Identifier: MIT
-"""Exactness, invalidation, append, spec-decode, and CUDA-graph tests for Rebase/Lease route reuse."""
+"""Exactness, FP32 cancellation, invalidation, remap, tie, append, spec-decode, and CUDA-graph tests
+for Rebase/Lease certified sparse route reuse."""
 
 from __future__ import annotations
 
@@ -39,10 +40,11 @@ def _assert_exact_route_match(
     window_pages: int,
     top_k_pages: int,
     dense_threshold_pages: int,
+    max_selected_pages: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     nq = query.shape[0]
     nkv = pool.cfg.num_kv_heads
-    max_sel = sink_pages + window_pages + top_k_pages
+    max_sel = max_selected_pages if max_selected_pages is not None else (sink_pages + window_pages + top_k_pages)
     dev = query.device
 
     ref_pages = torch.full((nq, nkv, max_sel), -1, dtype=torch.int32, device=dev)
@@ -125,10 +127,8 @@ def test_route_lease_exact_parity_slow_and_abrupt_drift(
         max_new_pages=16,
     ))
     try:
-        # Build keys with clear topical structure + varied page norms so multi-bucket envelope is exercised
         k = torch.randn(total_pages * block_size, num_kv_heads, head_dim, dtype=torch.bfloat16, device=dev) * 0.25
         v = torch.randn_like(k)
-        # Plant high-signal clusters and high-norm outlier pages
         g_dir = torch.randn(num_kv_heads, head_dim, dtype=torch.float32, device=dev)
         g_dir = g_dir / (g_dir.norm(dim=-1, keepdim=True) + 1e-6)
         for s in range(num_seqs):
@@ -136,7 +136,6 @@ def test_route_lease_exact_parity_slow_and_abrupt_drift(
             for hot_p in range(10, 46):
                 t0 = (base + hot_p) * block_size
                 k[t0 : t0 + block_size] = (k[t0 : t0 + block_size].float() + 1.4 * g_dir.unsqueeze(0)).to(torch.bfloat16)
-            # High-norm outlier pages in omitted region (tests radius bucketing)
             for out_p in (120, 180):
                 t0 = (base + out_p) * block_size
                 k[t0 : t0 + block_size] = (k[t0 : t0 + block_size].float() * 3.0 - 0.5 * g_dir.unsqueeze(0)).to(torch.bfloat16)
@@ -196,11 +195,84 @@ def test_route_lease_exact_parity_slow_and_abrupt_drift(
         pool.close()
 
 
-def test_route_lease_incremental_page_growth_and_mutation_invalidation() -> None:
+@pytest.mark.parametrize("case", ["large_cancel_2e24", "small_cancel_64"])
+def test_route_lease_fp32_cancellation_counterexamples(case: str) -> None:
+    """Regressions for catastrophic FP32 cancellation in score reductions:
+    certificate MUST reject reuse when forward-error bound can cross the cutoff."""
+    dev = torch.device("cuda:0")
+    block_size = 16
+    head_dim = 64
+    num_pages = 8  # sink=1, win=1 -> 6 middle pages, k=1, slack=0
+
+    pool = L0xRELayerPool(L0xREPoolConfig(
+        device_id=0, num_blocks=16, block_size=block_size,
+        num_kv_heads=1, head_dim=head_dim, kv_format="bf16",
+        hot_blocks=0, pin_blocks=0, host_headroom_bytes=64 << 20,
+    ))
+    lease = pool.create_route_lease(L0xRERouteLeaseConfig(
+        max_seqs=1, max_q_heads=1, max_top_k_pages=1, slack_pages=0, max_new_pages=4,
+    ))
+    try:
+        k = torch.zeros(num_pages * block_size, 1, head_dim, dtype=torch.bfloat16, device=dev)
+        v = torch.zeros_like(k)
+        q0 = torch.zeros(1, 1, head_dim, dtype=torch.bfloat16, device=dev)
+        q1 = torch.zeros(1, 1, head_dim, dtype=torch.bfloat16, device=dev)
+
+        if case == "large_cancel_2e24":
+            # Winner page 1 gets score 1.0 via coord 1; omitted page 2 cancels 2^24 - 2^24 + 1 -> 0 vs 2
+            k[1 * block_size : 2 * block_size, 0, 1] = 1.0
+            k[2 * block_size : 3 * block_size, 0, 0] = 1.0
+            k[2 * block_size : 3 * block_size, 0, 16] = 1.0
+            k[2 * block_size : 3 * block_size, 0, 32] = 1.0
+            q0[0, 0, 1] = 1.0
+            q0[0, 0, 0] = float(2**24)
+            q0[0, 0, 16] = float(-(2**24))
+            q0[0, 0, 32] = 1.0
+            q1.copy_(q0)
+            q1[0, 0, 32] = 1.0078125
+        else:
+            # Winner page 1 gets 2^-15; omitted page 2 cancels 64*8 - 64*8 + 2^-18*8 -> 0 vs 2^-14
+            k[1 * block_size : 2 * block_size, 0, 1] = 1.0
+            k[2 * block_size : 3 * block_size, 0, 0] = 8.0
+            k[2 * block_size : 3 * block_size, 0, 8] = 8.0
+            k[2 * block_size : 3 * block_size, 0, 16] = 8.0
+            q0[0, 0, 1] = float(2**-15)
+            q0[0, 0, 0] = 64.0
+            q0[0, 0, 8] = -64.0
+            q0[0, 0, 16] = float(2**-18)
+            q1.copy_(q0)
+            q1[0, 0, 16] = float(2**-18 + 2**-25)
+
+        pool.kv_write_and_index(k, v, torch.arange(num_pages * block_size, dtype=torch.int64, device=dev))
+        bt = torch.arange(num_pages, dtype=torch.int32, device=dev).unsqueeze(0)
+        q_seq = torch.tensor([0], dtype=torch.int32, device=dev)
+        q_pos = torch.tensor([num_pages * block_size - 1], dtype=torch.int32, device=dev)
+
+        # Anchor on q0
+        _assert_exact_route_match(
+            pool, lease, q0, bt, q_seq, q_pos,
+            sink_pages=1, window_pages=1, top_k_pages=1, dense_threshold_pages=3,
+        )
+        # Step to q1: must NOT falsely certify stale winner; must match stock exactly!
+        lease.reset_stats()
+        _assert_exact_route_match(
+            pool, lease, q1, bt, q_seq, q_pos,
+            sink_pages=1, window_pages=1, top_k_pages=1, dense_threshold_pages=3,
+        )
+        assert lease.stats()["hits"] == 0, f"Cancellation case {case} should not certify stale route"
+    finally:
+        lease.close()
+        pool.close()
+
+
+def test_route_lease_pool_binding_interior_remap_and_per_seq_isolation() -> None:
     """Verify:
-    1) Decoding into tail pages and graduating new middle pages preserves certified hits & exact parity.
-    2) Writing into an anchored middle block or copy_blocks() automatically invalidates the lease.
-    3) Explicit lease.invalidate(seq_ids) clears only targeted sequences.
+    1) A lease created for pool A is rejected on same-shaped pool B.
+    2) An interior omitted block-table remap ([..., old_pb, ...] -> [..., new_pb, ...]) auto-invalidates.
+    3) Mutating an anchored middle block of seq 0 invalidates seq 0 ONLY (seq 1 still hits!).
+    4) Graduating newly-entered middle pages (pages 184..186) are scored live and can enter top-K.
+    5) Straddling cutoff ties fall back safely and match stock universal sets.
+    6) Undersized max_selected_pages < sink + window stays strictly in bounds.
     """
     torch.manual_seed(2026)
     dev = torch.device("cuda:0")
@@ -210,7 +282,7 @@ def test_route_lease_incremental_page_growth_and_mutation_invalidation() -> None
     extra_pages = 6
     max_pages = init_pages + extra_pages
 
-    pool = L0xRELayerPool(L0xREPoolConfig(
+    cfg = L0xREPoolConfig(
         device_id=0,
         num_blocks=max_pages * 2 + 16,
         block_size=block_size,
@@ -221,7 +293,9 @@ def test_route_lease_incremental_page_growth_and_mutation_invalidation() -> None
         pin_blocks=4,
         hot_ways=4,
         host_headroom_bytes=256 << 20,
-    ))
+    )
+    pool = L0xRELayerPool(cfg)
+    pool_other = L0xRELayerPool(cfg)
     lease = pool.create_route_lease(L0xRERouteLeaseConfig(
         max_seqs=2,
         max_q_heads=num_q_heads,
@@ -242,12 +316,37 @@ def test_route_lease_incremental_page_growth_and_mutation_invalidation() -> None
                 k[p * block_size : (p + 1) * block_size] = (
                     k[p * block_size : (p + 1) * block_size].float() + 1.5 * g_dir.unsqueeze(0)
                 ).to(torch.bfloat16)
+            # Plant hot keys in pages 184..186 (currently inside the 16-page window [184..199],
+            # so they will ACTUALLY GRADUATE into the middle range when 3 new pages append!)
+            for p in (184, 185, 186):
+                k[p * block_size : (p + 1) * block_size] = (
+                    torch.ones(block_size, num_kv_heads, head_dim, device=dev) * 10.0 * g_dir.unsqueeze(0)
+                ).to(torch.bfloat16)
             slots = torch.arange(s * max_pages * block_size, (s * max_pages + init_pages) * block_size, dtype=torch.int64, device=dev)
             pool.kv_write_and_index(k, v, slots)
+
+        # Also pre-index one spare super-hot physical block for the interior block-table remap test
+        spare_pb = max_pages * 2 + 5
+        k_spare = (torch.ones(block_size, num_kv_heads, head_dim, device=dev) * 12.0 * g_dir.unsqueeze(0)).to(torch.bfloat16)
+        pool.kv_write_and_index(
+            k_spare,
+            torch.randn_like(k_spare),
+            torch.arange(spare_pb * block_size, (spare_pb + 1) * block_size, dtype=torch.int64, device=dev),
+        )
 
         q = (g_dir.repeat_interleave(4, dim=0).unsqueeze(0).expand(2, -1, -1).to(torch.bfloat16)).contiguous()
         q_seq = torch.tensor([0, 1], dtype=torch.int32, device=dev)
         q_pos = torch.tensor([init_pages * block_size - 1, init_pages * block_size - 1], dtype=torch.int32, device=dev)
+
+        # 1) Reject lease on a different same-shaped pool!
+        with pytest.raises(RuntimeError):
+            sp_tmp = torch.empty((2, num_kv_heads, 44), dtype=torch.int32, device=dev)
+            sc_tmp = torch.empty((2, num_kv_heads), dtype=torch.int32, device=dev)
+            pool_other.select_pages_leased(
+                lease, q, bt, q_seq, q_pos,
+                sink_pages=4, window_pages=16, top_k_pages=24, dense_threshold_pages=44,
+                selected_logical_pages=sp_tmp, selected_counts=sc_tmp,
+            )
 
         # Anchor at init_pages
         _assert_exact_route_match(
@@ -255,36 +354,38 @@ def test_route_lease_incremental_page_growth_and_mutation_invalidation() -> None
             sink_pages=4, window_pages=16, top_k_pages=24, dense_threshold_pages=44,
         )
 
-        # Append 3 brand-new pages to BOTH sequences (writes only to brand-new blocks -> zero epoch bump!)
+        # 2) Append 3 new pages so pages 184..186 actually graduate from window -> middle while hitting!
         lease.reset_stats()
         for step_p in range(3):
             lp = init_pages + step_p
             for s in range(2):
                 pb = s * max_pages + lp
                 bt[s, lp] = pb
-                # Make one newly graduated page strongly match q!
-                k_new = (torch.randn(block_size, num_kv_heads, head_dim, device=dev) * 0.2 + 2.5 * g_dir.unsqueeze(0)).to(torch.bfloat16)
-                v_new = torch.randn_like(k_new)
-                slots_new = torch.arange(pb * block_size, (pb + 1) * block_size, dtype=torch.int64, device=dev)
-                pool.kv_write_and_index(k_new, v_new, slots_new)
+                k_new = torch.randn(block_size, num_kv_heads, head_dim, dtype=torch.bfloat16, device=dev) * 0.2
+                pool.kv_write_and_index(
+                    k_new, torch.randn_like(k_new),
+                    torch.arange(pb * block_size, (pb + 1) * block_size, dtype=torch.int64, device=dev),
+                )
             q_pos = torch.tensor([(lp + 1) * block_size - 1, (lp + 1) * block_size - 1], dtype=torch.int32, device=dev)
             q_step = (q.float() + 0.002 * torch.randn_like(q.float())).to(torch.bfloat16).contiguous()
-            _assert_exact_route_match(
+            got_p, got_c = _assert_exact_route_match(
                 pool, lease, q_step, bt, q_seq, q_pos,
                 sink_pages=4, window_pages=16, top_k_pages=24, dense_threshold_pages=44,
             )
-        st_grow = lease.stats()
-        assert st_grow["hits"] > 0, f"Expected certified hits across new-page appends, got {st_grow}"
+            # Newly graduated hot page (184 + step_p) must be selected on certified hit!
+            for s in range(2):
+                for h in range(num_kv_heads):
+                    assert (184 + step_p) in set(got_p[s, h, : int(got_c[s, h].item())].tolist())
+        assert lease.stats()["hits"] > 0
 
-        # Now mutate an ANCHORED OMITTED middle block directly -> must auto-invalidate via lm_epoch!
+        # 3) Per-sequence mutation isolation: mutate an anchored middle block of seq 0 ONLY!
+        # Seq 0 must auto-invalidate; seq 1 MUST STILL HIT (no cross-sequence churn)!
         lease.reset_stats()
         mutated_lp = 150
         mutated_pb = int(bt[0, mutated_lp].item())
         k_hot = (torch.ones(block_size, num_kv_heads, head_dim, device=dev) * 10.0 * g_dir.unsqueeze(0)).to(torch.bfloat16)
-        v_hot = torch.randn_like(k_hot)
         pool.kv_write_and_index(
-            k_hot,
-            v_hot,
+            k_hot, torch.randn_like(k_hot),
             torch.arange(mutated_pb * block_size, (mutated_pb + 1) * block_size, dtype=torch.int64, device=dev),
         )
         got_p, got_c = _assert_exact_route_match(
@@ -292,46 +393,54 @@ def test_route_lease_incremental_page_growth_and_mutation_invalidation() -> None
             sink_pages=4, window_pages=16, top_k_pages=24, dense_threshold_pages=44,
         )
         st_mut = lease.stats()
-        assert st_mut["misses"] == 2 * num_kv_heads, f"Expected auto-invalidation on middle mutation, got {st_mut}"
+        assert st_mut["misses"] == num_kv_heads, f"Only seq 0 should miss, got {st_mut}"
+        assert st_mut["hits"] == num_kv_heads, f"Seq 1 should stay cached, got {st_mut}"
         for h in range(num_kv_heads):
             assert mutated_lp in set(got_p[0, h, : int(got_c[0, h].item())].tolist())
 
-        # Re-establish hit, then mutate via copy_blocks into an anchored middle block -> must auto-invalidate!
-        _assert_exact_route_match(
+        # 4) Interior omitted block-table remap on seq 1 WITHOUT calling invalidate() or writing!
+        lease.reset_stats()
+        remap_lp = 120
+        bt[1, remap_lp] = spare_pb
+        got_p, got_c = _assert_exact_route_match(
             pool, lease, q, bt, q_seq, q_pos,
             sink_pages=4, window_pages=16, top_k_pages=24, dense_threshold_pages=44,
         )
-        assert lease.stats()["hits"] > 0
+        st_remap = lease.stats()
+        assert st_remap["misses"] == num_kv_heads, f"Remapped seq 1 must miss, got {st_remap}"
+        assert st_remap["hits"] == num_kv_heads, f"Unchanged seq 0 must hit, got {st_remap}"
+        for h in range(num_kv_heads):
+            assert remap_lp in set(got_p[1, h, : int(got_c[1, h].item())].tolist())
 
+        # 5) copy_blocks into seq 0 middle block -> invalidates seq 0 only
         lease.reset_stats()
-        dst_pb = int(bt[1, 140].item())
+        dst_pb = int(bt[0, 140].item())
         pool.copy_blocks(
-            torch.tensor([mutated_pb], dtype=torch.int32, device=dev),
+            torch.tensor([spare_pb], dtype=torch.int32, device=dev),
             torch.tensor([dst_pb], dtype=torch.int32, device=dev),
         )
         _assert_exact_route_match(
             pool, lease, q, bt, q_seq, q_pos,
             sink_pages=4, window_pages=16, top_k_pages=24, dense_threshold_pages=44,
         )
-        assert lease.stats()["misses"] == 2 * num_kv_heads
+        st_cow = lease.stats()
+        assert st_cow["misses"] == num_kv_heads and st_cow["hits"] == num_kv_heads
 
-        # Explicit selective invalidation of seq 0 only: seq 1 must still hit, seq 0 must miss
-        lease.reset_stats()
-        lease.invalidate(torch.tensor([0], dtype=torch.int32, device=dev))
+        # 6) Undersized max_selected_pages < sink_pages + window_pages stays in bounds
         _assert_exact_route_match(
             pool, lease, q, bt, q_seq, q_pos,
             sink_pages=4, window_pages=16, top_k_pages=24, dense_threshold_pages=44,
+            max_selected_pages=10,
         )
-        st_sel = lease.stats()
-        assert st_sel["misses"] == num_kv_heads
-        assert st_sel["hits"] == num_kv_heads
     finally:
         lease.close()
         pool.close()
+        pool_other.close()
 
 
-def test_route_lease_spec_decode_multi_query_and_cuda_graph() -> None:
-    """Verify multi-query-per-seq (DFlash2 / spec-decode dq=8) race-free behavior & CUDA graph replay."""
+def test_route_lease_spec_decode_and_cuda_graph_reanchor_cycle() -> None:
+    """Verify multi-query spec-decode (dq=8) AND CUDA graph replay across forced invalidation ->
+    miss -> re-anchor -> subsequent hit (catches baked host step_id bugs)."""
     torch.manual_seed(3030)
     dev = torch.device("cuda:0")
     block_size = 16
@@ -369,7 +478,6 @@ def test_route_lease_spec_decode_multi_query_and_cuda_graph() -> None:
         pool.kv_write_and_index(k, v, torch.arange(pages_per_seq * block_size, dtype=torch.int64, device=dev))
         bt = torch.arange(pages_per_seq, dtype=torch.int32, device=dev).unsqueeze(0)
 
-        # 8 speculative queries all belonging to seq 0!
         dq = 8
         q_spec = (
             g_dir.repeat_interleave(4, dim=0).unsqueeze(0).expand(dq, -1, -1)
@@ -378,25 +486,11 @@ def test_route_lease_spec_decode_multi_query_and_cuda_graph() -> None:
         q_seq = torch.zeros(dq, dtype=torch.int32, device=dev)
         q_pos = torch.arange(pages_per_seq * block_size - dq, pages_per_seq * block_size, dtype=torch.int32, device=dev)
 
-        # First call: all 8 queries miss, exactly one wins anchor without data race
-        _assert_exact_route_match(
-            pool, lease, q_spec, bt, q_seq, q_pos,
-            sink_pages=4, window_pages=16, top_k_pages=24, dense_threshold_pages=44,
-        )
-        # Second call with small drift: all 8 queries read-only hit simultaneously!
-        lease.reset_stats()
-        q_spec2 = (q_spec.float() + 0.002 * torch.randn_like(q_spec.float())).to(torch.bfloat16).contiguous()
-        _assert_exact_route_match(
-            pool, lease, q_spec2, bt, q_seq, q_pos,
-            sink_pages=4, window_pages=16, top_k_pages=24, dense_threshold_pages=44,
-        )
-        assert lease.stats()["hits"] == dq * num_kv_heads
-
-        # CUDA graph capture and replay
+        # Warmup eager + capture CUDA graph
         max_sel = 4 + 16 + 24
         sel_g = torch.full((dq, num_kv_heads, max_sel), -1, dtype=torch.int32, device=dev)
         cnt_g = torch.zeros((dq, num_kv_heads), dtype=torch.int32, device=dev)
-        q_buf = q_spec2.clone()
+        q_buf = q_spec.clone()
 
         s = torch.cuda.Stream()
         s.wait_stream(torch.cuda.current_stream())
@@ -416,10 +510,25 @@ def test_route_lease_spec_decode_multi_query_and_cuda_graph() -> None:
                 selected_logical_pages=sel_g, selected_counts=cnt_g,
             )
 
-        for _ in range(5):
-            q_buf.copy_((q_spec2.float() + 0.002 * torch.randn_like(q_spec2.float())).to(torch.bfloat16))
+        # Repeat THREE full cycles inside the SAME captured graph:
+        # invalidate -> replay 1 (miss + re-anchor inside graph!) -> replay 2 (must HIT inside graph!)
+        for cycle in range(3):
+            lease.invalidate()
+            lease.reset_stats()
+            q_buf.copy_((q_spec.float() + 0.002 * (cycle + 1) * torch.randn_like(q_spec.float())).to(torch.bfloat16))
             g.replay()
             torch.cuda.synchronize()
+            st_miss = lease.stats()
+            assert st_miss["misses"] == dq * num_kv_heads and st_miss["hits"] == 0
+
+            lease.reset_stats()
+            g.replay()
+            torch.cuda.synchronize()
+            st_hit = lease.stats()
+            assert st_hit["hits"] == dq * num_kv_heads and st_hit["misses"] == 0, (
+                f"CUDA graph cycle {cycle} failed to re-anchor and hit on next replay: {st_hit}"
+            )
+
             ref_p = torch.full_like(sel_g, -1)
             ref_c = torch.zeros_like(cnt_g)
             pool.select_pages_universal(
@@ -429,6 +538,67 @@ def test_route_lease_spec_decode_multi_query_and_cuda_graph() -> None:
             )
             torch.cuda.synchronize()
             assert _extract_selected_sets(sel_g, cnt_g) == _extract_selected_sets(ref_p, ref_c)
+    finally:
+        lease.close()
+        pool.close()
+
+
+def test_route_lease_straddling_tie_falls_back_to_stock() -> None:
+    """When multiple leased candidates tie right at the top-k cutoff (n_gt + n_eq > k_sel),
+    the lease must fall back to the stock selector rather than picking an arbitrary tied subset."""
+    torch.manual_seed(4040)
+    dev = torch.device("cuda:0")
+    block_size = 16
+    num_kv_heads, num_q_heads, head_dim = 1, 1, 64
+    pages_per_seq = 64
+
+    pool = L0xRELayerPool(L0xREPoolConfig(
+        device_id=0,
+        num_blocks=pages_per_seq + 8,
+        block_size=block_size,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        kv_format="fp8",
+        hot_blocks=16,
+        pin_blocks=4,
+        hot_ways=4,
+        host_headroom_bytes=128 << 20,
+    ))
+    lease = pool.create_route_lease(L0xRERouteLeaseConfig(
+        max_seqs=1,
+        max_q_heads=num_q_heads,
+        max_top_k_pages=8,
+        slack_pages=8,
+        max_new_pages=8,
+    ))
+    try:
+        k = torch.zeros(pages_per_seq * block_size, num_kv_heads, head_dim, dtype=torch.bfloat16, device=dev)
+        v = torch.zeros_like(k)
+        # 6 clearly-winning pages (score 10.0), 6 tied pages at cutoff (score 4.0), rest 0.0
+        for p in range(10, 16):
+            k[p * block_size : (p + 1) * block_size, :, 0] = 10.0
+        for p in range(16, 22):
+            k[p * block_size : (p + 1) * block_size, :, 0] = 4.0
+        pool.kv_write_and_index(k, v, torch.arange(pages_per_seq * block_size, dtype=torch.int64, device=dev))
+        bt = torch.arange(pages_per_seq, dtype=torch.int32, device=dev).unsqueeze(0)
+        q = torch.zeros(1, num_q_heads, head_dim, dtype=torch.bfloat16, device=dev)
+        q[:, :, 0] = 1.0
+        q_seq = torch.zeros(1, dtype=torch.int32, device=dev)
+        q_pos = torch.tensor([pages_per_seq * block_size - 1], dtype=torch.int32, device=dev)
+
+        # Call 1: anchor with top_k_pages=8 -> 6 strictly-above + 6 tied at 4.0 -> straddles cutoff!
+        _assert_exact_route_match(
+            pool, lease, q, bt, q_seq, q_pos,
+            sink_pages=4, window_pages=16, top_k_pages=8, dense_threshold_pages=28,
+        )
+        # Call 2: exact same query; lease sees straddling tie (6 + 6 = 12 > 8) and MUST fall back!
+        lease.reset_stats()
+        _assert_exact_route_match(
+            pool, lease, q, bt, q_seq, q_pos,
+            sink_pages=4, window_pages=16, top_k_pages=8, dense_threshold_pages=28,
+        )
+        st = lease.stats()
+        assert st["hits"] == 0 and st["misses"] == 1, f"expected straddling tie fallback, got {st}"
     finally:
         lease.close()
         pool.close()

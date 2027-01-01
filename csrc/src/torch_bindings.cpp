@@ -10,6 +10,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -595,6 +596,14 @@ void py_qsa_idx_nvfp4_score_prefill(
         "l0xre_qsa_idx_nvfp4_score_prefill_bf16");
 }
 
+int32_t checked_i32_qsa(int64_t v, const char * name) {
+    TORCH_CHECK(
+        v >= int64_t(std::numeric_limits<int32_t>::min()) &&
+        v <= int64_t(std::numeric_limits<int32_t>::max()),
+        name, " out of int32 range: ", v);
+    return int32_t(v);
+}
+
 void py_qsa_idx_nvfp4_build_vpages(
         const torch::Tensor & k_cache_u8,
         const torch::Tensor & page_table,
@@ -637,7 +646,7 @@ void py_qsa_idx_nvfp4_build_vpages(
     check_status(
         l0xre_qsa_idx_nvfp4_build_vpages(
             k_cache_u8.data_ptr(),
-            int32_t(k_cache_u8.size(0)),
+            checked_i32_qsa(k_cache_u8.size(0), "num_blocks"),
             int64_t(k_cache_u8.stride(0)),
             int64_t(k_cache_u8.stride(1)),
             page_table.data_ptr<int32_t>(),
@@ -646,13 +655,13 @@ void py_qsa_idx_nvfp4_build_vpages(
             vp_k_cache_u8.data_ptr(),
             vp_members.data_ptr<int32_t>(),
             vp_meta.data_ptr<int32_t>(),
-            int32_t(num_reqs),
-            int32_t(k_cache_u8.size(1)),
-            int32_t(page_table.size(1)),
-            int32_t(vp_k_cache_u8.size(1)),
-            int32_t(vp_size),
-            int32_t(window_vpages),
-            int32_t(first_window),
+            checked_i32_qsa(num_reqs, "num_reqs"),
+            checked_i32_qsa(k_cache_u8.size(1), "page_size"),
+            checked_i32_qsa(page_table.size(1), "page_table_width"),
+            checked_i32_qsa(vp_k_cache_u8.size(1), "max_vpages"),
+            checked_i32_qsa(vp_size, "vp_size"),
+            checked_i32_qsa(window_vpages, "window_vpages"),
+            checked_i32_qsa(first_window, "first_window"),
             float(adj_bonus),
             stream),
         "l0xre_qsa_idx_nvfp4_build_vpages");
@@ -729,7 +738,7 @@ void py_qsa_idx_nvfp4_score_mapped_decode(
             int64_t(q.stride(1)),
             int32_t(q.size(1)),
             k_cache_u8.data_ptr(),
-            int32_t(k_cache_u8.size(0)),
+            checked_i32_qsa(k_cache_u8.size(0), "num_blocks"),
             int64_t(k_cache_u8.stride(0)),
             int64_t(k_cache_u8.stride(1)),
             page_table.data_ptr<int32_t>(),
@@ -743,14 +752,14 @@ void py_qsa_idx_nvfp4_score_mapped_decode(
             out_cols.data_ptr<int32_t>(),
             out_logits.data_ptr<float>(),
             out_counts.data_ptr<int32_t>(),
-            int32_t(num_reqs),
-            int32_t(decode_query_len),
-            int32_t(k_cache_u8.size(1)),
-            int32_t(page_table.size(1)),
-            int32_t(vp_k_cache_u8.size(1)),
-            int32_t(vp_members.size(2)),
-            int32_t(selected_vpages.size(1)),
-            int32_t(out_cols.size(1)),
+            checked_i32_qsa(num_reqs, "num_reqs"),
+            checked_i32_qsa(decode_query_len, "decode_query_len"),
+            checked_i32_qsa(k_cache_u8.size(1), "page_size"),
+            checked_i32_qsa(page_table.size(1), "page_table_width"),
+            checked_i32_qsa(vp_k_cache_u8.size(1), "max_vpages"),
+            checked_i32_qsa(vp_members.size(2), "vp_size"),
+            checked_i32_qsa(selected_vpages.size(1), "top_m_vpages"),
+            checked_i32_qsa(out_cols.size(1), "max_out_cols"),
             stream),
         "l0xre_qsa_idx_nvfp4_score_mapped_decode_bf16");
 }

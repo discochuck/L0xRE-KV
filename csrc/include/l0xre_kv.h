@@ -313,7 +313,11 @@ l0xre_status_t l0xre_qsa_idx_nvfp4_score_prefill_bf16(
 // virtual pages' member columns plus the ungrouped causal tail.
 // `d_vp_meta` has shape [num_reqs, 2] int32 storing {built_vpages, built_window_vpages} so
 // scorer calls automatically inherit the exact causal window geometry used during building.
-// `first_window` supports incremental builds (skipping already-built windows < first_window).
+// `first_window` is a hint for incremental builds: each request automatically rewinds to
+// `min(first_window, prev_built_vpages / window_vpages)` (or 0 if `prev_window_vpages !=
+// window_vpages` or reset) so heterogeneous batches and reused slots never publish unbuilt windows.
+// Supported launch bounds: `num_reqs <= 65535`, `window_vpages in [1, 64 / vp_size]`, and
+// `max_out_cols > 0`.
 // Note: Stage 1b prioritizes the most recent causal tail columns within `max_out_cols` and
 // truncates virtual-page selection if `max_out_cols < top_m_vpages * vp_size + tail_cols`.
 l0xre_status_t l0xre_qsa_idx_nvfp4_build_vpages(

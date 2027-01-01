@@ -4,6 +4,7 @@
 
 #include "l0xre_internal.cuh"
 
+#include <climits>
 #include <cmath>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -737,7 +738,10 @@ __device__ __forceinline__ void l0xre_encode_nvfp4_row_warp(
 }
 
 // Kernel M1: Build causal virtual pages within each local span window of W = window_vpages * vp_size <= 64 cols.
-// Grid: (num_window_blocks, num_reqs), Block: 128 threads (4 warps).
+// Reads prior per-request vp_meta read-only so heterogeneous batches, reused slots, and window_vpages
+// changes automatically rewind each request's start window to its earliest missing window.
+// Metadata publication runs in the follow-up kernel M1b on the same stream (zero race).
+// Grid: (max(1, max_fit_windows), num_reqs), Block: 128 threads (4 warps).
 __global__ void l0xre_qsa_idx_nvfp4_build_vpages_kernel(
         const uint8_t * __restrict__ k_cache_u8,
         int32_t num_blocks,
@@ -748,7 +752,7 @@ __global__ void l0xre_qsa_idx_nvfp4_build_vpages_kernel(
         const int32_t * __restrict__ num_cols_per_req,
         uint8_t * __restrict__ vp_k_cache_u8,
         int32_t * __restrict__ vp_members,
-        int32_t * __restrict__ vp_meta,
+        const int32_t * __restrict__ prev_vp_meta,
         int32_t num_reqs,
         int32_t page_size,
         int32_t page_table_width,
@@ -758,7 +762,7 @@ __global__ void l0xre_qsa_idx_nvfp4_build_vpages_kernel(
         int32_t first_window,
         float   adj_bonus) {
     const int32_t req = int32_t(blockIdx.y);
-    const int32_t win_idx = first_window + int32_t(blockIdx.x);
+    const int32_t win_idx = int32_t(blockIdx.x);
     if (req >= num_reqs) {
         return;
     }
@@ -774,14 +778,19 @@ __global__ void l0xre_qsa_idx_nvfp4_build_vpages_kernel(
     // can ever be published in vp_meta (fixes partial-window capacity hazard).
     const int32_t max_fit_windows = max_vpages / window_vpages;
     const int32_t built_windows = min(full_windows, max_fit_windows);
-    const int32_t max_built_vp = built_windows * window_vpages;
 
-    if (blockIdx.x == 0 && threadIdx.x == 0) {
-        vp_meta[int64_t(req) * 2 + 0] = max_built_vp;
-        vp_meta[int64_t(req) * 2 + 1] = window_vpages;
+    // Per-request incremental start window: never skip missing windows for lagging/reused requests
+    int32_t req_start_win = 0;
+    if (first_window > 0) {
+        const int32_t prev_vp = __ldg(prev_vp_meta + int64_t(req) * 2 + 0);
+        const int32_t prev_wv = __ldg(prev_vp_meta + int64_t(req) * 2 + 1);
+        if (prev_wv == window_vpages && prev_vp > 0) {
+            const int32_t prev_built_wins = min(max_fit_windows, prev_vp / window_vpages);
+            req_start_win = min(first_window, prev_built_wins);
+        }
     }
 
-    if (win_idx < 0 || win_idx >= built_windows) {
+    if (win_idx < req_start_win || win_idx >= built_windows) {
         return;
     }
     const int32_t vp_base = win_idx * window_vpages;
@@ -942,6 +951,30 @@ __global__ void l0xre_qsa_idx_nvfp4_build_vpages_kernel(
     }
 }
 
+// Kernel M1b: Publish updated {built_vpages, window_vpages} metadata after all M1 builder blocks finish.
+__global__ void l0xre_qsa_idx_nvfp4_publish_vp_meta_kernel(
+        const int32_t * __restrict__ num_cols_per_req,
+        int32_t * __restrict__ vp_meta,
+        int32_t num_reqs,
+        int32_t page_size,
+        int32_t page_table_width,
+        int32_t max_vpages,
+        int32_t vp_size,
+        int32_t window_vpages) {
+    const int32_t req = int32_t(blockIdx.x) * int32_t(blockDim.x) + int32_t(threadIdx.x);
+    if (req >= num_reqs) {
+        return;
+    }
+    const int32_t total_cap_cols = page_table_width * page_size;
+    int32_t n_cols = num_cols_per_req[req];
+    if (n_cols < 0) n_cols = 0;
+    if (n_cols > total_cap_cols) n_cols = total_cap_cols;
+    const int32_t window_cols = window_vpages * vp_size;
+    const int32_t built_windows = min(n_cols / window_cols, max_vpages / window_vpages);
+    vp_meta[int64_t(req) * 2 + 0] = built_windows * window_vpages;
+    vp_meta[int64_t(req) * 2 + 1] = window_vpages;
+}
+
 // Kernel M2 (Stage 1): Tensor Core m16n8k16 coarse scoring over virtual-page NVFP4 keys.
 // Reads built geometry {built_vp_count, built_window_vpages} from vp_meta and only scores
 // causal virtual pages whose entire window lies strictly inside [0, vis_q).
@@ -972,7 +1005,7 @@ l0xre_qsa_idx_nvfp4_score_vpages_kernel(
 
     const int32_t raw_built_vp = __ldg(vp_meta + int64_t(req) * 2 + 0);
     const int32_t built_wv = __ldg(vp_meta + int64_t(req) * 2 + 1);
-    const bool valid_meta = (built_wv > 0 && built_wv * vp_size <= kMappedMaxWindowCols);
+    const bool valid_meta = (built_wv > 0 && built_wv <= (kMappedMaxWindowCols / vp_size));
     const int32_t eff_wv = valid_meta ? built_wv : 1;
     const int32_t built_vp = valid_meta
         ? ((min(max_vpages, max(0, raw_built_vp)) / eff_wv) * eff_wv)
@@ -1162,7 +1195,7 @@ __global__ void l0xre_qsa_select_topm_and_expand_kernel(
     const int32_t req = row / decode_query_len;
     const int32_t raw_built_vp = __ldg(vp_meta + int64_t(req) * 2 + 0);
     const int32_t built_wv = __ldg(vp_meta + int64_t(req) * 2 + 1);
-    const bool valid_meta = (built_wv > 0 && built_wv * vp_size <= kMappedMaxWindowCols);
+    const bool valid_meta = (built_wv > 0 && built_wv <= (kMappedMaxWindowCols / vp_size));
     const int32_t eff_wv = valid_meta ? built_wv : 1;
     const int32_t built_vp = valid_meta
         ? ((min(max_vpages, max(0, raw_built_vp)) / eff_wv) * eff_wv)
@@ -1418,8 +1451,14 @@ l0xre_qsa_idx_nvfp4_score_fine_members_kernel(
         if (g == 0) {
             const int32_t c0 = cand_base + 2 * t;
             const int32_t c1 = c0 + 1;
-            if (c0 < n_cand) my_logits[c0] = s0;
-            if (c1 < n_cand) my_logits[c1] = s1;
+            if (c0 < n_cand) {
+                const int32_t col0 = __ldg(my_cols + c0);
+                my_logits[c0] = (col0 >= 0 && col0 < max_logical_cols) ? s0 : -INFINITY;
+            }
+            if (c1 < n_cand) {
+                const int32_t col1 = __ldg(my_cols + c1);
+                my_logits[c1] = (col1 >= 0 && col1 < max_logical_cols) ? s1 : -INFINITY;
+            }
         }
     }
 }
@@ -1455,9 +1494,11 @@ l0xre_status_t l0xre_qsa_idx_nvfp4_build_vpages(
         !d_vp_k_cache_u8 || !d_vp_members || !d_vp_meta) {
         return L0XRE_ERR_INVALID_ARG;
     }
-    if (num_blocks <= 0 || page_size <= 0 || page_table_width <= 0 || first_window < 0 ||
+    if (num_reqs > 65535 || num_blocks <= 0 || page_size <= 0 || page_table_width <= 0 || first_window < 0 ||
         (vp_size != 8 && vp_size != 16 && vp_size != 32) ||
-        window_vpages <= 0 || (vp_size * window_vpages) > kMappedMaxWindowCols ||
+        window_vpages <= 0 || window_vpages > (kMappedMaxWindowCols / vp_size) ||
+        int64_t(page_table_width) * int64_t(page_size) > int64_t(INT32_MAX) ||
+        int64_t(max_vpages) * int64_t(vp_size) > int64_t(INT32_MAX) ||
         !std::isfinite(adj_bonus)) {
         return L0XRE_ERR_INVALID_ARG;
     }
@@ -1469,28 +1510,42 @@ l0xre_status_t l0xre_qsa_idx_nvfp4_build_vpages(
     }
 
     const int32_t max_fit_windows = max_vpages / window_vpages;
-    const int32_t num_win_blocks = (first_window < max_fit_windows) ? (max_fit_windows - first_window) : 1;
-    const dim3 grid(num_win_blocks, num_reqs, 1);
-    const dim3 block(128, 1, 1);
-    l0xre_qsa_idx_nvfp4_build_vpages_kernel<<<grid, block, 0, stream>>>(
-        reinterpret_cast<const uint8_t *>(d_k_cache_u8),
-        num_blocks,
-        cache_block_stride,
-        cache_slot_stride,
-        d_page_table,
-        pt_stride_req,
+    if (max_fit_windows > 0) {
+        const dim3 grid(max_fit_windows, num_reqs, 1);
+        const dim3 block(128, 1, 1);
+        l0xre_qsa_idx_nvfp4_build_vpages_kernel<<<grid, block, 0, stream>>>(
+            reinterpret_cast<const uint8_t *>(d_k_cache_u8),
+            num_blocks,
+            cache_block_stride,
+            cache_slot_stride,
+            d_page_table,
+            pt_stride_req,
+            d_num_cols_per_req,
+            reinterpret_cast<uint8_t *>(d_vp_k_cache_u8),
+            d_vp_members,
+            d_vp_meta,
+            num_reqs,
+            page_size,
+            page_table_width,
+            max_vpages,
+            vp_size,
+            window_vpages,
+            first_window,
+            adj_bonus);
+        if (cudaGetLastError() != cudaSuccess) {
+            return L0XRE_ERR_CUDA;
+        }
+    }
+    const int32_t pub_blocks = (num_reqs + 255) / 256;
+    l0xre_qsa_idx_nvfp4_publish_vp_meta_kernel<<<pub_blocks, 256, 0, stream>>>(
         d_num_cols_per_req,
-        reinterpret_cast<uint8_t *>(d_vp_k_cache_u8),
-        d_vp_members,
         d_vp_meta,
         num_reqs,
         page_size,
         page_table_width,
         max_vpages,
         vp_size,
-        window_vpages,
-        first_window,
-        adj_bonus);
+        window_vpages);
     return cudaGetLastError() == cudaSuccess ? L0XRE_OK : L0XRE_ERR_CUDA;
 }
 
@@ -1523,7 +1578,7 @@ l0xre_status_t l0xre_qsa_idx_nvfp4_score_mapped_decode_bf16(
         int32_t top_m_vpages,
         int32_t max_out_cols,
         cudaStream_t stream) {
-    if (num_reqs <= 0 || decode_query_len <= 0 || page_size <= 0 || page_table_width <= 0 || max_out_cols <= 0) {
+    if (num_reqs <= 0 || decode_query_len <= 0) {
         return L0XRE_OK;
     }
     if (!d_q_bf16 || !d_k_cache_u8 || !d_page_table || !d_vp_k_cache_u8 || !d_vp_members ||
@@ -1534,8 +1589,19 @@ l0xre_status_t l0xre_qsa_idx_nvfp4_score_mapped_decode_bf16(
     if (num_heads != 4 && num_heads != 8) {
         return L0XRE_ERR_UNSUPPORTED;
     }
-    if (num_blocks <= 0 || max_vpages <= 0 || top_m_vpages <= 0 ||
-        (vp_size != 8 && vp_size != 16 && vp_size != 32)) {
+    if (num_reqs > 65535 || num_blocks <= 0 || page_size <= 0 || page_table_width <= 0 ||
+        max_vpages <= 0 || top_m_vpages <= 0 || max_out_cols <= 0 ||
+        (vp_size != 8 && vp_size != 16 && vp_size != 32) ||
+        int64_t(page_table_width) * int64_t(page_size) > int64_t(INT32_MAX) ||
+        int64_t(max_vpages) * int64_t(vp_size) > int64_t(INT32_MAX) ||
+        int64_t(num_reqs) * int64_t(decode_query_len) > int64_t(INT32_MAX)) {
+        return L0XRE_ERR_INVALID_ARG;
+    }
+    const int64_t stage1_grid_z = (int64_t(decode_query_len) + kMaxQPerChunk - 1) / kMaxQPerChunk;
+    const int32_t stage2_iters = (max_out_cols >= 2048) ? 4 : 2;
+    const int64_t stage2_stride = int64_t(stage2_iters) * kColsPerIter;
+    const int64_t stage2_cand_tiles = (int64_t(max_out_cols) + stage2_stride - 1) / stage2_stride;
+    if (stage1_grid_z > 65535 || stage2_cand_tiles > 65535) {
         return L0XRE_ERR_INVALID_ARG;
     }
     // Enforce 16-byte alignment for vectorized uint4 query loads and 8-byte alignment for uint2 KV loads.
@@ -1555,9 +1621,9 @@ l0xre_status_t l0xre_qsa_idx_nvfp4_score_mapped_decode_bf16(
     // Stage 1: Coarse Tensor Core NVFP4 scoring over virtual-page representative keys
     {
         const int32_t iters_per_cta = (max_vpages >= 4096 && num_reqs >= 4) ? 4 : 2;
-        const int32_t cols_per_cta = iters_per_cta * kColsPerIter;
-        const int32_t grid_x = (max_vpages + cols_per_cta - 1) / cols_per_cta;
-        const int32_t grid_z = (decode_query_len + kMaxQPerChunk - 1) / kMaxQPerChunk;
+        const int64_t cols_per_cta = int64_t(iters_per_cta) * kColsPerIter;
+        const int32_t grid_x = int32_t((int64_t(max_vpages) + cols_per_cta - 1) / cols_per_cta);
+        const int32_t grid_z = int32_t(stage1_grid_z);
         const dim3 grid(grid_x, num_reqs, grid_z);
         const dim3 block(kWarpsPerCta * 32, 1, 1);
 
@@ -1611,9 +1677,8 @@ l0xre_status_t l0xre_qsa_idx_nvfp4_score_mapped_decode_bf16(
 
     // Stage 2: Fine Tensor Core NVFP4 scoring over ONLY the expanded compact candidate columns
     {
-        const int32_t iters_per_cta = (max_out_cols >= 2048) ? 4 : 2;
-        const int32_t cols_per_cta = iters_per_cta * kColsPerIter;
-        const int32_t cand_tiles = (max_out_cols + cols_per_cta - 1) / cols_per_cta;
+        const int32_t iters_per_cta = stage2_iters;
+        const int32_t cand_tiles = int32_t(stage2_cand_tiles);
         const dim3 grid(total_rows, cand_tiles, 1);
         const dim3 block(kWarpsPerCta * 32, 1, 1);
         if (num_heads == 4) {

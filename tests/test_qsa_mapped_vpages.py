@@ -205,26 +205,66 @@ def test_mapped_vpages_partial_capacity_boundaries_incremental_and_validation() 
     assert int(on_t[0].item()) == 40
     assert oc_t[0].tolist() == list(range(216, 256))
 
-    # 5) Incremental first_window build matches full rebuild bit-for-bit
+    # 5) Heterogeneous multi-request incremental build + slot reuse + window_vpages change
+    #    Req 0 previously built to 128 cols (2 wins), Req 1 to 64 cols (1 win), Req 2 slot reset (0 wins);
+    #    grow all 3 to 256 cols with first_window=2 -> lagging/reset requests must rewind and build missing windows!
+    pt3 = pt.repeat(3, 1).contiguous()
+    vp_k_full3 = torch.zeros((3, max_vp, 1, 72), dtype=torch.uint8, device=dev)
+    vp_m_full3 = torch.full((3, max_vp, 16), -1, dtype=torch.int32, device=dev)
+    vp_meta_full3 = torch.zeros((3, 2), dtype=torch.int32, device=dev)
+    _C.qsa_idx_nvfp4_build_vpages(
+        k_cache, pt3, torch.tensor([256, 256, 256], dtype=torch.int32, device=dev),
+        vp_k_full3, vp_m_full3, vp_meta_full3, vp_size=16, window_vpages=4, first_window=0, adj_bonus=0.15,
+    )
+
+    vp_k_inc3 = torch.full_like(vp_k_full3, 0xEE)
+    vp_m_inc3 = torch.full_like(vp_m_full3, 77777)
+    vp_meta_inc3 = torch.zeros_like(vp_meta_full3)
+    _C.qsa_idx_nvfp4_build_vpages(
+        k_cache, pt3, torch.tensor([128, 64, 0], dtype=torch.int32, device=dev),
+        vp_k_inc3, vp_m_inc3, vp_meta_inc3, vp_size=16, window_vpages=4, first_window=0, adj_bonus=0.15,
+    )
+    # Also verify changing window_vpages from 2 -> 4 with first_window=2 forces clean full rebuild on req 2
+    vp_meta_inc3[2, 0] = 8
+    vp_meta_inc3[2, 1] = 2
+    _C.qsa_idx_nvfp4_build_vpages(
+        k_cache, pt3, torch.tensor([256, 256, 256], dtype=torch.int32, device=dev),
+        vp_k_inc3, vp_m_inc3, vp_meta_inc3, vp_size=16, window_vpages=4, first_window=2, adj_bonus=0.15,
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(vp_k_inc3, vp_k_full3)
+    assert torch.equal(vp_m_inc3, vp_m_full3)
+    assert torch.equal(vp_meta_inc3, vp_meta_full3)
+
+    # 6) Validation: NaN adj_bonus, int32-overflow window_vpages, zero max_out_cols, misaligned sliced q,
+    #    and extreme negative finite adj_bonus / OOB pb
     vp_k_inc = torch.zeros_like(vp_k)
     vp_m_inc = torch.full_like(vp_m, -1)
     vp_meta_inc = torch.zeros_like(vp_meta)
-    _C.qsa_idx_nvfp4_build_vpages(
-        k_cache, pt, torch.tensor([128], dtype=torch.int32, device=dev),
-        vp_k_inc, vp_m_inc, vp_meta_inc, vp_size=16, window_vpages=4, first_window=0, adj_bonus=0.15,
-    )
-    _C.qsa_idx_nvfp4_build_vpages(
-        k_cache, pt, torch.tensor([256], dtype=torch.int32, device=dev),
-        vp_k_inc, vp_m_inc, vp_meta_inc, vp_size=16, window_vpages=4, first_window=2, adj_bonus=0.15,
-    )
-    torch.cuda.synchronize()
-    assert torch.equal(vp_k_inc, vp_k) and torch.equal(vp_m_inc, vp_m) and torch.equal(vp_meta_inc, vp_meta)
-
-    # 6) Validation: NaN adj_bonus, misaligned sliced q, and extreme negative finite adj_bonus / OOB pb
     with pytest.raises(RuntimeError):
         _C.qsa_idx_nvfp4_build_vpages(
             k_cache, pt, torch.tensor([256], dtype=torch.int32, device=dev),
             vp_k_inc, vp_m_inc, vp_meta_inc, vp_size=16, window_vpages=4, first_window=0, adj_bonus=float("nan"),
+        )
+
+    # Signed int32 multiplication overflow: vp_size=8 * window_vpages=536870912 == 0 in int32 -> MUST reject!
+    vp_m_8 = torch.full((1, max_vp, 8), -1, dtype=torch.int32, device=dev)
+    with pytest.raises(RuntimeError):
+        _C.qsa_idx_nvfp4_build_vpages(
+            k_cache, pt, torch.tensor([256], dtype=torch.int32, device=dev),
+            vp_k_inc, vp_m_8, vp_meta_inc, vp_size=8, window_vpages=536_870_912, first_window=0, adj_bonus=0.15,
+        )
+
+    # Zero-width max_out_cols must reject rather than silently leaving out_counts dirty
+    with pytest.raises(RuntimeError):
+        _C.qsa_idx_nvfp4_score_mapped_decode(
+            q, k_cache, pt, vp_k, vp_m, vp_meta,
+            torch.tensor([256], dtype=torch.int32, device=dev),
+            torch.empty((1, max_vp), dtype=torch.float32, device=dev),
+            torch.empty((1, 4), dtype=torch.int32, device=dev),
+            torch.empty((1, 0), dtype=torch.int32, device=dev),
+            torch.empty((1, 0), dtype=torch.float32, device=dev),
+            on_t, decode_query_len=1,
         )
 
     q_misaligned = torch.randn((1, 8, 129), dtype=torch.bfloat16, device=dev)[:, :, :128]

@@ -11,6 +11,7 @@
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
+#include <vector>
 
 #if defined(__linux__)
 #include <sys/mman.h>
@@ -31,13 +32,25 @@ struct DeviceSplitKArena {
     size_t   o_cap = 0;
     size_t   ml_cap = 0;
     int      ref_count = 0;
+    std::vector<l0xre_layer_pool_t *> attached_pools;
 };
 
 std::mutex g_splitk_mutex;
 std::unordered_map<int, DeviceSplitKArena> g_splitk_arenas;
 
+void sync_attached_splitk_pools_locked(const DeviceSplitKArena & a) {
+    for (l0xre_layer_pool_t * p : a.attached_pools) {
+        if (p) {
+            p->splitk_o = a.o;
+            p->splitk_o_cap_floats = a.o_cap;
+            p->splitk_ml = a.ml;
+            p->splitk_ml_cap_elems = a.ml_cap;
+        }
+    }
+}
+
 l0xre_status_t acquire_shared_splitk(
-        int device_id, size_t need_o, size_t need_ml,
+        int device_id, l0xre_layer_pool_t * pool, size_t need_o, size_t need_ml,
         float *& out_o, size_t & out_o_cap,
         float2 *& out_ml, size_t & out_ml_cap,
         size_t & out_new_vram_bytes) {
@@ -45,6 +58,7 @@ l0xre_status_t acquire_shared_splitk(
     std::lock_guard<std::mutex> lk(g_splitk_mutex);
     DeviceSplitKArena & a = g_splitk_arenas[device_id];
     const size_t prev_bytes = a.o_cap * sizeof(float) + a.ml_cap * sizeof(float2);
+    bool grew = false;
     if (need_o > a.o_cap) {
         if (a.o) {
             (void) cudaFree(a.o);
@@ -53,9 +67,11 @@ l0xre_status_t acquire_shared_splitk(
         }
         if (cudaMalloc(&a.o, need_o * sizeof(float)) != cudaSuccess) {
             (void) cudaGetLastError();
+            sync_attached_splitk_pools_locked(a);
             return L0XRE_ERR_OOM_DEVICE;
         }
         a.o_cap = need_o;
+        grew = true;
     }
     if (need_ml > a.ml_cap) {
         if (a.ml) {
@@ -65,11 +81,19 @@ l0xre_status_t acquire_shared_splitk(
         }
         if (cudaMalloc(&a.ml, need_ml * sizeof(float2)) != cudaSuccess) {
             (void) cudaGetLastError();
+            sync_attached_splitk_pools_locked(a);
             return L0XRE_ERR_OOM_DEVICE;
         }
         a.ml_cap = need_ml;
+        grew = true;
     }
     a.ref_count += 1;
+    if (pool) {
+        a.attached_pools.push_back(pool);
+    }
+    if (grew) {
+        sync_attached_splitk_pools_locked(a);
+    }
     const size_t cur_bytes = a.o_cap * sizeof(float) + a.ml_cap * sizeof(float2);
     if (cur_bytes > prev_bytes) {
         out_new_vram_bytes = cur_bytes - prev_bytes;
@@ -81,13 +105,17 @@ l0xre_status_t acquire_shared_splitk(
     return L0XRE_OK;
 }
 
-void release_shared_splitk(int device_id) {
+void release_shared_splitk(int device_id, l0xre_layer_pool_t * pool) {
     std::lock_guard<std::mutex> lk(g_splitk_mutex);
     auto it = g_splitk_arenas.find(device_id);
     if (it == g_splitk_arenas.end()) {
         return;
     }
     DeviceSplitKArena & a = it->second;
+    if (pool) {
+        auto & v = a.attached_pools;
+        v.erase(std::remove(v.begin(), v.end(), pool), v.end());
+    }
     if (a.ref_count > 0) {
         a.ref_count -= 1;
     }
@@ -455,7 +483,8 @@ int32_t l0xre_wavefit_select_splits(
         int32_t min_work_per_split,
         int32_t max_splits,
         int32_t wave_capacity_ctas,
-        int32_t require_pow2) {
+        int32_t require_pow2,
+        int32_t min_splits) {
     return l0xre_wavefit_select_splits_impl(
         base_ctas,
         work_units,
@@ -463,9 +492,7 @@ int32_t l0xre_wavefit_select_splits(
         max_splits,
         wave_capacity_ctas,
         require_pow2,
-        1.0f,
-        2.5f,
-        0.12f);
+        min_splits);
 }
 
 size_t l0xre_kv_head_row_bytes(l0xre_kv_format_t fmt, int32_t head_dim) {
@@ -593,7 +620,7 @@ l0xre_status_t l0xre_layer_pool_create(const l0xre_layer_config_t * cfg, l0xre_l
         const size_t init_o = init_ml * size_t(cfg->head_dim);
         size_t added_vram = 0;
         l0xre_status_t sk_st = acquire_shared_splitk(
-            cfg->device_id, init_o, init_ml,
+            cfg->device_id, pool, init_o, init_ml,
             pool->splitk_o, pool->splitk_o_cap_floats,
             pool->splitk_ml, pool->splitk_ml_cap_elems,
             added_vram);
@@ -646,7 +673,7 @@ void l0xre_layer_pool_destroy(l0xre_layer_pool_t * pool) {
     if (pool->k_min)          (void) cudaFree(pool->k_min);
     if (pool->k_max)          (void) cudaFree(pool->k_max);
     if (pool->splitk_o || pool->splitk_ml) {
-        release_shared_splitk(pool->cfg.device_id);
+        release_shared_splitk(pool->cfg.device_id, pool);
         pool->splitk_o = nullptr;
         pool->splitk_ml = nullptr;
     }
@@ -760,6 +787,7 @@ l0xre_status_t l0xre_ensure_splitk_scratch(
         const size_t alloc_floats = std::max(need_o_floats, need_o_floats + (need_o_floats >> 2));
         if (cudaMalloc(&a.o, alloc_floats * sizeof(float)) != cudaSuccess) {
             (void) cudaGetLastError();
+            sync_attached_splitk_pools_locked(a);
             return L0XRE_ERR_OOM_DEVICE;
         }
         a.o_cap = alloc_floats;
@@ -773,14 +801,12 @@ l0xre_status_t l0xre_ensure_splitk_scratch(
         const size_t alloc_elems = std::max(need_ml_elems, need_ml_elems + (need_ml_elems >> 2));
         if (cudaMalloc(&a.ml, alloc_elems * sizeof(float2)) != cudaSuccess) {
             (void) cudaGetLastError();
+            sync_attached_splitk_pools_locked(a);
             return L0XRE_ERR_OOM_DEVICE;
         }
         a.ml_cap = alloc_elems;
     }
-    pool->splitk_o = a.o;
-    pool->splitk_o_cap_floats = a.o_cap;
-    pool->splitk_ml = a.ml;
-    pool->splitk_ml_cap_elems = a.ml_cap;
+    sync_attached_splitk_pools_locked(a);
     return L0XRE_OK;
 }
 

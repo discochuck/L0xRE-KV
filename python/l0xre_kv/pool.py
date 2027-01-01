@@ -45,6 +45,7 @@ def select_wavefit_splits(
     max_splits: int = 64,
     wave_capacity_ctas: int = 256,
     require_pow2: bool = False,
+    min_splits: int = 1,
 ) -> int:
     """WaveFit (arXiv:2612.48034) wave-aware Split-K selector."""
     return int(
@@ -55,6 +56,7 @@ def select_wavefit_splits(
             int(max_splits),
             int(wave_capacity_ctas),
             bool(require_pow2),
+            int(min_splits),
         )
     )
 

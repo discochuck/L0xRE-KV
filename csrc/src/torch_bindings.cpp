@@ -8,6 +8,7 @@
 #include <torch/extension.h>
 
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -32,20 +33,30 @@ bool py_has_native_fp4_ptx(int64_t device_id) {
     return l0xre_has_native_fp4_ptx(int32_t(device_id)) != 0;
 }
 
+int32_t checked_i32(int64_t v, const char * name) {
+    TORCH_CHECK(
+        v >= int64_t(std::numeric_limits<int32_t>::min()) &&
+        v <= int64_t(std::numeric_limits<int32_t>::max()),
+        name, " out of int32 range: ", v);
+    return int32_t(v);
+}
+
 int64_t py_wavefit_select_splits(
         int64_t base_ctas,
         int64_t work_units,
         int64_t min_work_per_split,
         int64_t max_splits,
         int64_t wave_capacity_ctas,
-        bool require_pow2) {
+        bool require_pow2,
+        int64_t min_splits) {
     return int64_t(l0xre_wavefit_select_splits(
-        int32_t(base_ctas),
-        int32_t(work_units),
-        int32_t(min_work_per_split),
-        int32_t(max_splits),
-        int32_t(wave_capacity_ctas),
-        require_pow2 ? 1 : 0));
+        checked_i32(base_ctas, "base_ctas"),
+        checked_i32(work_units, "work_units"),
+        checked_i32(min_work_per_split, "min_work_per_split"),
+        checked_i32(max_splits, "max_splits"),
+        checked_i32(wave_capacity_ctas, "wave_capacity_ctas"),
+        require_pow2 ? 1 : 0,
+        checked_i32(min_splits, "min_splits")));
 }
 
 int64_t py_create_layer_pool(
@@ -774,6 +785,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("max_splits") = 64,
         py::arg("wave_capacity_ctas") = 256,
         py::arg("require_pow2") = false,
+        py::arg("min_splits") = 1,
         "WaveFit (arXiv:2612.48034) wave-aware Split-K selector");
     m.def("ple_cache_create", &py_ple_cache_create, "Create 4-way host-RAM cache + parallel pread engine for PLE rows");
     m.def("ple_cache_destroy", &py_ple_cache_destroy, "Destroy PLE host-RAM cache");

@@ -1262,7 +1262,8 @@ l0xre_status_t l0xre_paged_sparse_attention_bf16(
 
     // Choose Split-K factor via WaveFit (arXiv:2612.48034) wave-aware cost model using the
     // GPU's cached CTA wave capacity (sm_count * active_blocks_per_sm). Keep k_splits=1 for
-    // bulk prefill >= 128 queries so BF16 Tensor Core Q-tiled prefill fires.
+    // bulk prefill >= 128 queries so BF16 Tensor Core Q-tiled prefill fires, and cap auto splits
+    // to preallocated Split-K scratch capacity so auto mode never reallocates under CUDA graphs.
     int32_t k_splits = params->split_k;
     if (k_splits <= 0) {
         if (params->num_queries >= 128 && (params->max_query_len == 0 || params->max_query_len >= 8)) {
@@ -1272,20 +1273,30 @@ l0xre_status_t l0xre_paged_sparse_attention_bf16(
             const int32_t q_tiles = (gqa + ATTN_GTILE - 1) / ATTN_GTILE;
             const int32_t base_ctas = pool->cfg.num_kv_heads * q_tiles * params->num_queries;
             const int32_t est_pages = d_selected_logical_pages ? params->max_selected_pages : params->max_blocks_per_seq;
+            // Express work in unified 16-token tiles while maintaining >= 4 pages per split (1/warp)
+            const int64_t est_tokens = int64_t(std::max<int32_t>(0, est_pages)) * int64_t(pool->cfg.block_size);
+            const int32_t work_tiles = int32_t(std::min<int64_t>(int64_t(INT32_MAX), (est_tokens + 15) / 16));
+            const int32_t min_tiles_per_split = std::max<int32_t>(
+                L0XRE_WAVEFIT_DEFAULT_MIN_WORK,
+                int32_t((int64_t(4) * int64_t(pool->cfg.block_size) + 15) / 16));
+            const int32_t scratch_max_s = l0xre_wavefit_scratch_max_splits(
+                pool->splitk_o_cap_floats,
+                pool->splitk_ml_cap_elems,
+                params->num_queries,
+                params->num_q_heads,
+                pool->cfg.head_dim,
+                MAX_SPARSE_SPLIT_K);
             const int32_t wave_cap = pool->wave_cap_sparse > 0
                 ? pool->wave_cap_sparse
                 : (std::max<int32_t>(1, pool->sm_count) * 4);
-            // At least 4 pages per split (1 page per warp in the 4-warp CTA)
             k_splits = l0xre_wavefit_select_splits_impl(
                 base_ctas,
-                est_pages,
-                4,
-                MAX_SPARSE_SPLIT_K,
+                work_tiles,
+                min_tiles_per_split,
+                scratch_max_s,
                 wave_cap,
                 0,
-                1.0f,
-                2.5f,
-                0.12f);
+                1);
         }
     }
     k_splits = std::max(1, std::min(MAX_SPARSE_SPLIT_K, k_splits));

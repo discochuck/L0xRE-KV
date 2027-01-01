@@ -1667,9 +1667,12 @@ l0xre_status_t dispatch_tok_impl(
     const int32_t q_tiles = (gqa + TOK_GTILE - 1) / TOK_GTILE;
     const int32_t cr = p->compress_ratio > 1 ? p->compress_ratio : 1;
 
-    // Route compressed-block prefill batches (num_queries >= 16, k_splits == 1) to SM80+/SM120 Tensor Core Q-tiled kernel
+    // Route compressed-block prefill batches (num_queries >= 16, k_splits == 1, spec_tile_q != 1)
+    // to SM80+/SM120 Tensor Core Q-tiled kernel. Honor spec_tile_q == 1 (non-spec fattn) and
+    // limit cr <= PREFILL_BK_TOKS so staged blocks fit the 16-token shared-memory tile.
     if constexpr (!SPLIT_K) {
-        if (p->num_queries >= PREFILL_QT && cr > 1 && d_valid_counts != nullptr) {
+        if (p->num_queries >= PREFILL_QT && p->spec_tile_q != 1 &&
+            cr > 1 && cr <= PREFILL_BK_TOKS && d_valid_counts != nullptr) {
             const int32_t tc_q_tiles = (gqa + PREFILL_TC_NWARPS - 1) / PREFILL_TC_NWARPS;
             const int32_t num_qtiles = (p->num_queries + PREFILL_QT - 1) / PREFILL_QT;
             const dim3 pgrid(pool->cfg.num_kv_heads * tc_q_tiles, num_qtiles, 1);
@@ -1701,8 +1704,8 @@ l0xre_status_t dispatch_tok_impl(
     // to the Split-K Q-Tiled Tensor Core kernel (eliminates 2x GQA + 4-8x spec-query redundant KV loads!).
     // When spec_tile_q == 1 (non-spec decode, 1 query/req), fall through to fattn directly.
     if constexpr (SPLIT_K) {
-        if (p->num_queries >= 2 && p->spec_tile_q != 1 && cr > 1 && d_valid_counts != nullptr &&
-            (k_splits & (k_splits - 1)) == 0) {
+        if (p->num_queries >= 2 && p->spec_tile_q != 1 && cr > 1 && cr <= PREFILL_BK_TOKS &&
+            d_valid_counts != nullptr && (k_splits & (k_splits - 1)) == 0) {
             const int32_t tile_q = (p->spec_tile_q >= 2 && p->spec_tile_q <= SPEC_QT)
                 ? p->spec_tile_q
                 : SPEC_QT;
@@ -1894,13 +1897,26 @@ l0xre_status_t l0xre_paged_token_sparse_attention_bf16(
         const int32_t q_tiles = (gqa + TOK_GTILE - 1) / TOK_GTILE;
         const int32_t base_ctas = pool->cfg.num_kv_heads * q_tiles * params->num_queries;
         const int32_t eff_cr = params->compress_ratio > 1 ? params->compress_ratio : 1;
-        const int32_t eff_topk = params->topk_width * eff_cr;
-        const int32_t work_tiles = (eff_topk + 15) / 16; // 16-token tiles
-        // Keep multi-user decode / spec-decode batches (e.g. B=1..32 x K=4 -> nq<=128)
-        // on high-occupancy Split-K rather than falling into Q-tiled prefill
-        // (which launches too few CTAs and overflows its hash table across distinct reqs).
-        if (eff_cr > 1 && d_valid_counts != nullptr && params->num_queries >= 2 &&
-            params->spec_tile_q != 1 && params->num_queries <= 256 && eff_topk >= 512) {
+        const int64_t eff_topk64 = int64_t(std::max<int32_t>(0, params->topk_width)) * int64_t(eff_cr);
+        const int32_t work_tiles = int32_t(std::min<int64_t>(int64_t(INT32_MAX), (eff_topk64 + 15) / 16));
+        const int32_t scratch_max_s = l0xre_wavefit_scratch_max_splits(
+            pool->splitk_o_cap_floats,
+            pool->splitk_ml_cap_elems,
+            params->num_queries,
+            params->num_q_heads,
+            pool->cfg.head_dim,
+            MAX_TOK_SPLIT_K);
+        // Keep large prefills (nq > 256 regardless of cr) and small compressed prefill chunks
+        // (nq >= 16, eff_topk < 512, spec_tile_q != 1) at k_splits = 1 so Q-tiled prefill fires
+        // and auto mode never blows up Split-K scratch memory.
+        if (params->num_queries > 256 || scratch_max_s <= 1) {
+            k_splits = 1;
+        } else if (eff_cr > 1 && eff_cr <= PREFILL_BK_TOKS && d_valid_counts != nullptr &&
+                   params->spec_tile_q != 1 && params->num_queries >= PREFILL_QT && eff_topk64 < 512) {
+            k_splits = 1;
+        } else if (eff_cr > 1 && eff_cr <= PREFILL_BK_TOKS && d_valid_counts != nullptr &&
+                   params->num_queries >= 2 && params->spec_tile_q != 1 &&
+                   params->num_queries <= 256 && eff_topk64 >= 512 && scratch_max_s >= 2) {
             const int32_t tile_q = (params->spec_tile_q >= 2 && params->spec_tile_q <= SPEC_QT)
                 ? params->spec_tile_q
                 : SPEC_QT;
@@ -1910,20 +1926,15 @@ l0xre_status_t l0xre_paged_token_sparse_attention_bf16(
             const int32_t wave_cap = pool->wave_cap_spec > 0
                 ? pool->wave_cap_spec
                 : (std::max<int32_t>(1, pool->sm_count) * 2);
-            const int32_t wf = l0xre_wavefit_select_splits_impl(
+            // Search eligible pow2 split counts [2..scratch_max_s] directly for spec_qtiled_splitk_kernel
+            k_splits = l0xre_wavefit_select_splits_impl(
                 spec_base_ctas,
                 work_tiles,
-                4,
-                MAX_TOK_SPLIT_K,
+                L0XRE_WAVEFIT_DEFAULT_MIN_WORK,
+                scratch_max_s,
                 wave_cap,
                 1,
-                1.0f,
-                2.5f,
-                0.12f);
-            // Preserve Split-K >= 2 (pow2) routing into spec_qtiled_splitk_kernel
-            k_splits = std::max<int32_t>(2, wf);
-        } else if (params->num_queries > 256 && eff_cr > 1 && d_valid_counts != nullptr) {
-            k_splits = 1;
+                2);
         } else {
             const int32_t wave_cap = pool->wave_cap_tok > 0
                 ? pool->wave_cap_tok
@@ -1931,13 +1942,11 @@ l0xre_status_t l0xre_paged_token_sparse_attention_bf16(
             k_splits = l0xre_wavefit_select_splits_impl(
                 base_ctas,
                 work_tiles,
-                4,
-                MAX_TOK_SPLIT_K,
+                L0XRE_WAVEFIT_DEFAULT_MIN_WORK,
+                scratch_max_s,
                 wave_cap,
                 0,
-                1.0f,
-                2.5f,
-                0.12f);
+                1);
         }
     }
     k_splits = std::max(1, std::min(MAX_TOK_SPLIT_K, k_splits));
